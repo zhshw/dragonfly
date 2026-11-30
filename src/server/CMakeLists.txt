@@ -14,6 +14,10 @@ add_executable(dragonfly dfly_main.cc version_monitor.cc cluster/raft/runtime/da
                cluster/raft/runtime/data_snapshot.cc cluster/raft/runtime/slot_migration_driver.cc)
 add_custom_target(check_dfly WORKING_DIRECTORY .. COMMAND ctest -L DFLY)
 cxx_link(dragonfly base dragonfly_lib cloud_lib dfly_raft_transport)
+if(WITH_RAFT_FOLLY)
+  target_sources(dragonfly PRIVATE stream/queue_node.cc stream/queue_state.cc)
+  target_compile_definitions(dragonfly PRIVATE DFLY_USE_STREAM)
+endif()
 
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   # Add core2 only to this file, thus avoiding instructions in this object file that

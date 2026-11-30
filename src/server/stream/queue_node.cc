@@ -1,0 +1,556 @@
+// Copyright 2026, DragonflyDB authors. All rights reserved.
+// See LICENSE for licensing terms.
+//
+
+#include "server/stream/queue_node.h"
+
+#include <openssl/rand.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <list>
+
+#include "base/logging.h"
+#include "server/cluster/raft/log/partition_log.h"
+#include "server/cluster/raft/quorum/campaign.h"
+#include "server/cluster/raft/quorum/fetch_replication.h"
+#include "server/cluster/raft/runtime/group.h"
+#include "server/cluster/raft/transport/raft_listener.h"
+#include "server/stream/listener.h"
+#include "server/stream/queue_state.h"
+#include "util/accept_server.h"
+#include "util/fibers/pool.h"
+
+namespace dfly::stream {
+namespace {
+using namespace std;
+using namespace chrono;
+namespace raft = cluster::raft;
+using raft::RaftGroup;
+
+constexpr size_t kMaxQueued = 64;
+constexpr auto kCommitTimeout = seconds(5);
+
+// Reserve enough for one Lease and one terminal operation per remaining attempt, including
+// record batch framing when those operations cannot be batched.
+constexpr uint64_t kControlBytesPerMessage = kMaxAttempts * 2 * 160;
+constexpr uint64_t kLogHeadroom = 64 << 10;
+constexpr uint32_t kDeliveryFields = 8 + 16 + 4 + 8 + 4;
+using TimePoint = steady_clock::time_point;
+
+uint64_t WallMs() {
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+string Sequences(uint64_t first, uint16_t count) {
+  auto reply = StatusPayload(Code::kOk);
+  Put(count, &reply);
+  for (uint16_t i = 0; i < count; ++i)
+    Put(first + i, &reply);
+  return reply;
+}
+
+struct ClientRequest {
+  Request request;
+  shared_ptr<const atomic_bool> closed;
+  Listener::Reply reply;
+  TimePoint wait_until;
+};
+
+struct Proposal {
+  int64_t end;
+  int32_t term;
+  TimePoint deadline;
+  Listener::Reply reply;
+  string success;
+  uint64_t lease_until;
+};
+
+struct Delivery {
+  uint64_t sequence;
+  Id token;
+  Message message;
+  string body;
+  size_t received = 0;
+};
+
+struct Take {
+  int32_t term;
+  uint64_t generation;
+  ClientRequest client;
+  vector<Delivery> deliveries;
+  size_t read_index = 0;
+  bool read_pending = false;
+  bool read_error = false;
+};
+
+class Queue {
+ public:
+  Queue(QueuePolicy policy, raft::VoterConnections addresses)
+      : state_(policy), addresses_(std::move(addresses)) {
+  }
+
+  void Attach(RaftGroup* group) {
+    group_ = group;
+    group_->SetDataDriver(
+        [this](RaftGroup::State state, bool unavailable) { return Drive(state, unavailable); });
+  }
+
+  absl::Status Apply(const raft::PartitionLog& log, int64_t hw) {
+    return state_.Apply(log, hw);
+  }
+
+  bool Submit(Request request, shared_ptr<const atomic_bool> closed, Listener::Reply reply) {
+    auto wait = steady_clock::now() +
+                (request.op == Op::kTake ? milliseconds(request.wait_ms) : kCommitTimeout);
+    return group_->TryDispatch([this, client = ClientRequest{std::move(request), std::move(closed),
+                                                             std::move(reply), wait}]() mutable {
+      if (client.closed->load(memory_order_acquire))
+        return;
+      if (waiting_.size() == kMaxQueued) {
+        client.reply(ErrorPayload(Code::kBusy, "Partition request queue is full"));
+        return;
+      }
+      waiting_.push_back(std::move(client));
+      group_->WakeData();
+    });
+  }
+
+ private:
+  optional<TimePoint> Drive(RaftGroup::State raft_state, bool unavailable);
+  string Info(RaftGroup::State raft_state, bool ready) const;
+  string Redirect(RaftGroup::State raft_state) const;
+  void PutLeader(RaftGroup::State state, string* reply) const;
+  void Propose(RaftGroup::State state, string value, Listener::Reply reply = {},
+               string success = {}, uint64_t lease_until = 0);
+  void Enqueue(RaftGroup::State state, const Request& request, Listener::Reply reply);
+  void Ack(RaftGroup::State state, const Request& request, Listener::Reply reply);
+  void StartTake(RaftGroup::State state, ClientRequest client);
+  void ContinueTake(RaftGroup::State state, bool leader);
+  void Expire(RaftGroup::State state, uint64_t now_ms);
+
+  QueueState state_;
+  raft::VoterConnections addresses_;
+  RaftGroup* group_ = nullptr;
+  list<ClientRequest> waiting_;
+  optional<Proposal> pending_;
+  optional<Take> take_;
+};
+
+void Queue::PutLeader(RaftGroup::State state, string* reply) const {
+  auto id = state.election.state().election.leader_id;
+  auto address = id ? addresses_.find(*id) : addresses_.end();
+  PutString(address == addresses_.end() ? string_view{} : address->second.host, reply);
+  Put<uint16_t>(address == addresses_.end() ? 0 : address->second.port, reply);
+}
+
+string Queue::Info(RaftGroup::State state, bool ready) const {
+  auto reply = StatusPayload(Code::kOk);
+  const auto& election = state.election.state();
+  PutId(state_.policy.resource.queue, &reply);
+  Put(state_.policy.resource.partition, &reply);
+  Put<uint32_t>(max(election.election.epoch, 0), &reply);
+  uint8_t role = election.role == raft::QuorumRole::kLeader     ? 2
+                 : election.role == raft::QuorumRole::kFollower ? 1
+                                                                : 0;
+  Put(role, &reply);
+  Put<uint8_t>(ready, &reply);
+  PutLeader(state, &reply);
+  Put(kMaxMessage, &reply);
+  Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
+  Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
+  Put<uint64_t>(state_.ready.size(), &reply);
+  Put<uint64_t>(state_.leased.size(), &reply);
+  Put(state_.log_bytes, &reply);
+  return reply;
+}
+
+string Queue::Redirect(RaftGroup::State state) const {
+  auto reply = ErrorPayload(Code::kNotLeader, "Current node is not the queue leader");
+  Put<uint32_t>(max(state.election.state().election.epoch, 0), &reply);
+  PutLeader(state, &reply);
+  return reply;
+}
+
+void Queue::Propose(RaftGroup::State state, string value, Listener::Reply reply, string success,
+                    uint64_t lease_until) {
+  const int32_t term = state.election.state().election.epoch;
+  const int64_t offset = state.log.End().end_offset;
+  auto batch = raft::MakeSingleRecordBatch(offset, term, WallMs(), array<string_view, 1>{value});
+  if (!batch.ok()) {
+    if (reply)
+      reply(ErrorPayload(Code::kBadRequest, "Queue record exceeds the log batch limit"));
+    return;
+  }
+  bool uncertain = false;
+  auto status = state.replication.Append(std::move(*batch), term, &uncertain);
+  if (!status.ok()) {
+    if (reply) {
+      reply(ErrorPayload(uncertain ? Code::kOutcomeUnknown : Code::kUnavailable,
+                         "Queue append did not complete"));
+    }
+    return;
+  }
+  pending_.emplace(Proposal{offset + 1, term, steady_clock::now() + kCommitTimeout,
+                            std::move(reply), std::move(success), lease_until});
+}
+
+void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listener::Reply reply) {
+  auto value = EncodeEnqueue(request);
+  auto existing = state_.enqueues.find(request.request_id);
+  if (existing != state_.enqueues.end()) {
+    const auto& r = existing->second;
+    reply(r.digest == Digest(value)
+              ? Sequences(r.first, r.count)
+              : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
+    return;
+  }
+  auto bytes = raft::SingleRecordBatchSize(value.size());
+  if (!bytes.ok() || *bytes > kMaxFrame) {
+    reply(ErrorPayload(Code::kBadRequest, "Queue batch exceeds the replication limit"));
+    return;
+  }
+  uint64_t reserved = (state_.messages.size() + request.count) * kControlBytesPerMessage;
+  if (state_.log_bytes + *bytes + reserved + kLogHeadroom > state_.policy.max_log_bytes) {
+    reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
+    return;
+  }
+  Propose(raft_state, std::move(value), std::move(reply),
+          Sequences(state_.next_sequence, request.count));
+}
+
+void Queue::Ack(RaftGroup::State raft_state, const Request& request, Listener::Reply reply) {
+  string response = StatusPayload(Code::kOk);
+  Put(request.count, &response);
+  set<Id> active;
+  for (const auto& token : request.tokens) {
+    bool pending = state_.leased.contains(token);
+    if (pending)
+      active.insert(token);
+    Put<uint16_t>(
+        static_cast<uint16_t>(pending || state_.acknowledged.contains(token) ? Code::kOk
+                                                                             : Code::kStaleToken),
+        &response);
+  }
+  if (active.empty()) {
+    reply(std::move(response));
+    return;
+  }
+  auto value = RecordValue(Record::kAck);
+  Put<uint16_t>(active.size(), &value);
+  for (const auto& token : active)
+    PutId(token, &value);
+  Propose(raft_state, std::move(value), std::move(reply), std::move(response));
+}
+
+void Queue::Expire(RaftGroup::State raft_state, uint64_t now_ms) {
+  vector<Id> expired;
+  for (const auto& [expires_at, token] : state_.expirations) {
+    if (expires_at > now_ms || expired.size() == kMaxBatch)
+      break;
+    expired.push_back(token);
+  }
+  auto value = RecordValue(Record::kExpire);
+  Put(now_ms, &value);
+  Put<uint16_t>(expired.size(), &value);
+  for (const auto& token : expired)
+    PutId(token, &value);
+  Propose(raft_state, std::move(value));
+}
+
+void Queue::StartTake(RaftGroup::State state, ClientRequest client) {
+  size_t count =
+      min<size_t>(client.request.count, state_.policy.max_inflight - state_.leased.size());
+  uint32_t size = 4;
+  vector<Delivery> deliveries;
+  for (uint64_t sequence : state_.ready) {
+    if (deliveries.size() == count)
+      break;
+    const auto& message = state_.messages.at(sequence);
+    uint32_t required = size + kDeliveryFields + message.length;
+    if (required > client.request.max_response_bytes) {
+      if (deliveries.empty()) {
+        auto reply = ErrorPayload(Code::kResponseTooSmall, "First queue message exceeds budget");
+        Put(required, &reply);
+        client.reply(std::move(reply));
+        return;
+      }
+      break;
+    }
+    Id token;
+    if (RAND_bytes(token.data(), token.size()) != 1 || state_.leased.contains(token) ||
+        state_.acknowledged.contains(token) ||
+        ranges::any_of(deliveries, [&](const Delivery& d) { return d.token == token; })) {
+      client.reply(ErrorPayload(Code::kUnavailable, "Could not generate queue token"));
+      return;
+    }
+    size = required;
+    deliveries.push_back({sequence, token, message, string(message.length, '\0')});
+  }
+  take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
+                     std::move(client), std::move(deliveries)});
+  ContinueTake(state, true);
+}
+
+void Queue::ContinueTake(RaftGroup::State state, bool leader) {
+  auto& take = *take_;
+  if (take.read_pending)
+    return;
+  if (take.client.closed->load(memory_order_acquire)) {
+    take_.reset();
+    return;
+  }
+  if (!leader || take.term != state.election.state().election.epoch ||
+      take.generation != state.log.content_generation() || take.read_error) {
+    take.client.reply(ErrorPayload(Code::kUnavailable, "Queue read interrupted"));
+    take_.reset();
+    return;
+  }
+  while (take.read_index < take.deliveries.size()) {
+    auto& delivery = take.deliveries[take.read_index];
+    if (delivery.received == delivery.body.size()) {
+      ++take.read_index;
+      continue;
+    }
+    auto dest = span(delivery.body).subspan(delivery.received);
+    auto extent =
+        state.log.OpenReadExtent(delivery.message.offset, state_.applied,
+                                 delivery.message.body_offset + delivery.received, dest.size());
+    if (!extent.ok()) {
+      take.client.reply(ErrorPayload(Code::kUnavailable, "Committed queue body is unavailable"));
+      take_.reset();
+      return;
+    }
+    take.read_pending = true;
+    group_->Read(extent->fd, extent->offset, dest,
+                 [this, fd = extent->fd, size = dest.size()](int result) {
+                   close(fd);
+                   auto& take = *take_;
+                   take.read_pending = false;
+                   if (result == -EINTR)
+                     return;
+                   if (result <= 0 || static_cast<size_t>(result) > size)
+                     take.read_error = true;
+                   else
+                     take.deliveries[take.read_index].received += result;
+                 });
+    return;
+  }
+  uint64_t deadline = WallMs() + state_.policy.lease_ms;
+  uint16_t count = take.deliveries.size();
+  auto value = RecordValue(Record::kLease);
+  Put(deadline, &value);
+  Put(count, &value);
+  auto reply = StatusPayload(Code::kOk);
+  Put(count, &reply);
+  for (const auto& delivery : take.deliveries) {
+    Put(delivery.sequence, &value);
+    PutId(delivery.token, &value);
+    Put(delivery.sequence, &reply);
+    PutId(delivery.token, &reply);
+    Put(delivery.message.attempt + 1, &reply);
+    Put(deadline, &reply);
+    PutBlob(delivery.body, &reply);
+  }
+  auto send = std::move(take.client.reply);
+  take_.reset();
+  Propose(state, std::move(value), std::move(send), std::move(reply), deadline);
+}
+
+optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) {
+  const auto now = steady_clock::now();
+  const auto wall = WallMs();
+  const auto& election = raft_state.election.state();
+  const auto hw = raft_state.replication.HighWatermark();
+  const bool leader = !unavailable && election.role == raft::QuorumRole::kLeader;
+  const bool applied = hw && *hw == state_.applied;
+  const bool ready = leader && applied && state_.initialized;
+  optional<TimePoint> next;
+  auto wake_at = [&](TimePoint deadline) {
+    if (!next || deadline < *next)
+      next = deadline;
+  };
+
+  if (pending_) {
+    if (!leader || pending_->term != election.election.epoch || pending_->deadline <= now) {
+      if (pending_->reply)
+        pending_->reply(ErrorPayload(Code::kOutcomeUnknown, "Queue commit interrupted"));
+      pending_.reset();
+    } else if (pending_->end <= state_.applied) {
+      if (pending_->reply) {
+        if (pending_->lease_until && pending_->lease_until <= wall)
+          pending_->reply(ErrorPayload(Code::kOutcomeUnknown, "Queue lease expired during commit"));
+        else
+          pending_->reply(std::move(pending_->success));
+      }
+      pending_.reset();
+    } else {
+      wake_at(pending_->deadline);
+    }
+  }
+  auto can_append = [&] {
+    return leader && applied && !pending_ && !raft_state.log.IoPending() &&
+           raft_state.log.End().end_offset == *hw;
+  };
+  if (take_ && (!leader || can_append()))
+    ContinueTake(raft_state, leader);
+
+  if (can_append() && !take_) {
+    if (!state_.initialized)
+      Propose(raft_state, state_.Initialization());
+    else if (!state_.expirations.empty() && state_.expirations.begin()->first <= wall)
+      Expire(raft_state, wall);
+  }
+  for (auto it = waiting_.begin(); it != waiting_.end();) {
+    auto& client = *it;
+    const auto& request = client.request;
+    optional<string> reply;
+    if (client.closed->load(memory_order_acquire)) {
+      it = waiting_.erase(it);
+      continue;
+    }
+    if (request.resource != state_.policy.resource) {
+      reply = ErrorPayload(Code::kUnknownPartition, "Unknown queue partition");
+    } else if (request.op == Op::kInfo) {
+      reply = Info(raft_state, ready);
+    } else if (unavailable) {
+      reply = ErrorPayload(Code::kUnavailable, "Queue partition unavailable");
+    } else if (!leader) {
+      reply = Redirect(raft_state);
+    } else if (!ready) {
+      reply = ErrorPayload(Code::kUnavailable, "Queue partition is recovering");
+    }
+    bool mutable_now = ready && !take_ && can_append();
+    if (!reply && request.op == Op::kTake) {
+      if (mutable_now && !state_.ready.empty() &&
+          state_.leased.size() < state_.policy.max_inflight) {
+        auto candidate = std::move(client);
+        it = waiting_.erase(it);
+        StartTake(raft_state, std::move(candidate));
+        continue;
+      }
+      if (client.wait_until <= now) {
+        reply = StatusPayload(Code::kOk);
+        Put<uint16_t>(0, &*reply);
+      }
+    } else if (!reply && mutable_now) {
+      if (request.op == Op::kEnqueue)
+        Enqueue(raft_state, request, std::move(client.reply));
+      else
+        Ack(raft_state, request, std::move(client.reply));
+      it = waiting_.erase(it);
+      continue;
+    } else if (!reply && client.wait_until <= now) {
+      reply = ErrorPayload(Code::kBusy, "Queue request expired before admission");
+    }
+    if (reply) {
+      client.reply(std::move(*reply));
+      it = waiting_.erase(it);
+    } else {
+      wake_at(client.wait_until);
+      ++it;
+    }
+  }
+  if (pending_)
+    wake_at(pending_->deadline);
+  if (leader && !state_.expirations.empty() && !pending_ && !take_) {
+    uint64_t expiry = state_.expirations.begin()->first;
+    uint64_t delay = expiry > wall ? expiry - wall : 1;
+    wake_at(now + milliseconds(min<uint64_t>(delay, 500)));
+  }
+  return next;
+}
+
+}  // namespace
+
+absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
+                      util::AcceptServer* acceptor) {
+  namespace raft = cluster::raft;
+  auto identity = raft::ReadRaftDirectory(options.dir);
+  if (!identity.ok())
+    return identity.status();
+  if (identity->cluster_id != options.cluster_id || identity->node_id != options.node_id)
+    return absl::FailedPreconditionError("Queue node identity differs from meta.properties");
+  auto queue_id = raft::ParseDirectoryId(options.queue_id);
+  if (!queue_id.ok())
+    return queue_id.status();
+  auto voters = raft::ParseVoterConnections(options.raft_voters);
+  if (!voters.ok())
+    return voters.status();
+  auto raft_listen = raft::ParseBootstrapServers(options.raft_listen);
+  auto listen = raft::ParseBootstrapServers(options.listen);
+  auto addresses = raft::ParseVoterConnections(options.stream_voters);
+  if (!addresses.ok())
+    return addresses.status();
+  if (voters->size() != 3 || addresses->size() != voters->size() ||
+      !voters->contains(options.node_id) || !addresses->contains(options.node_id) ||
+      !raft_listen.ok() || raft_listen->size() != 1 || !listen.ok() || listen->size() != 1 ||
+      raft_listen->front() != voters->at(options.node_id) ||
+      listen->front() != addresses->at(options.node_id)) {
+    return absl::InvalidArgumentError(
+        "Expected matching static raft and Stream endpoints for three voters");
+  }
+  set<uint16_t> ports;
+  for (const auto& [id, endpoint] : *voters) {
+    auto stream_address = addresses->find(id);
+    if (stream_address == addresses->end() || stream_address->second.port == 0 ||
+        stream_address->second.host != "127.0.0.1" || endpoint.host != "127.0.0.1" ||
+        endpoint.port == 0 || !ports.insert(endpoint.port).second ||
+        !ports.insert(stream_address->second.port).second) {
+      return absl::InvalidArgumentError("Queue prototype requires distinct loopback endpoints");
+    }
+  }
+  if (options.credential.empty() || options.credential.size() > 1024 ||
+      options.partition > INT32_MAX || options.lease_ms < 100 || options.lease_ms > 3600000 ||
+      options.max_inflight == 0 || options.max_inflight > 65536 ||
+      options.max_log_bytes < 2 * kLogHeadroom) {
+    return absl::InvalidArgumentError("Invalid queue credential, partition, lease or capacity");
+  }
+  auto policy = QueuePolicy{{*queue_id, options.partition},
+                            options.lease_ms,
+                            options.max_inflight,
+                            options.max_log_bytes};
+  Queue queue(policy, std::move(*addresses));
+  Listener stream(std::move(options.credential), [&](auto request, auto closed, auto reply) {
+    return queue.Submit(std::move(request), std::move(closed), std::move(reply));
+  });
+  auto opened =
+      RaftGroup::Open(options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters,
+                      false, [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); });
+  if (!opened.ok())
+    return opened.status();
+
+  auto& group = **opened;
+  queue.Attach(&group);
+  auto handlers = group.Handlers();
+  handlers.add_voter = {};
+  handlers.remove_voter = {};
+  handlers.update_voter = {};
+  raft::RaftServer peers(raft::kMaxRaftFrame, std::move(handlers));
+  const auto& local = raft_listen->front();
+  if (auto ec = peers.Listen(local.host, local.port, acceptor); ec)
+    return absl::ErrnoToStatus(ec.value(), "Binding queue Raft listener");
+  if (auto ec = stream.Listen(listen->front().host, listen->front().port); ec) {
+    peers.Stop();
+    return absl::ErrnoToStatus(ec.value(), "Binding Stream listener");
+  }
+  LOG(INFO) << "Stream client I/O: Folly AsyncIoUringSocket / IoUringBackend on "
+            << listen->front().host << ":" << listen->front().port;
+
+  util::fb2::Done stopped;
+  acceptor->TriggerOnBreakSignal([&] { stopped.Notify(); });
+  acceptor->Run();
+  group.Start(pool->GetNextProactor());
+  stopped.Wait();
+  stream.Stop();
+  group.RequestStop();
+  peers.Stop();
+  group.Join();
+  acceptor->Stop(true);
+  acceptor->TriggerOnBreakSignal({});
+  return absl::OkStatus();
+}
+
+}  // namespace dfly::stream

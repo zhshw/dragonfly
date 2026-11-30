@@ -66,6 +66,9 @@
 #include "server/main_service.h"
 #include "server/server_family.h"
 #include "server/set_family.h"
+#ifdef DFLY_USE_STREAM
+#include "server/stream/queue_node.h"
+#endif
 #include "server/version.h"
 #include "server/version_monitor.h"
 #include "strings/human_readable.h"
@@ -92,7 +95,17 @@ ABSL_FLAG(string, raft_bootstrap_topology, "",
 ABSL_FLAG(string, raft_cluster_id, "", "Cluster ID recorded by raft_storage format.");
 ABSL_FLAG(int32_t, raft_node_id, -1, "Node ID recorded by raft_storage format.");
 ABSL_FLAG(string, raft_quorum_voters, "",
-          "Static metadata voters as id@host:port, separated by commas.");
+          "Static metadata or queue voters as id@host:port, separated by commas.");
+#ifdef DFLY_USE_STREAM
+ABSL_FLAG(string, stream_listen, "", "Stream client loopback host:port.");
+ABSL_FLAG(string, stream_voters, "",
+          "Stream client endpoints as id@host:port, separated by commas.");
+ABSL_FLAG(string, stream_queue_id, "", "Base64url queue UUID for the Stream partition.");
+ABSL_FLAG(uint32_t, stream_partition, 0, "Static Stream partition ID.");
+ABSL_FLAG(uint32_t, stream_lease_ms, 30000, "Stream delivery lease in milliseconds.");
+ABSL_FLAG(uint32_t, stream_max_inflight, 1024, "Maximum outstanding delivery leases.");
+ABSL_FLAG(uint64_t, stream_max_log_bytes, 256 << 20, "Stream log admission budget in bytes.");
+#endif
 ABSL_DECLARE_FLAG(int32_t, port);
 ABSL_DECLARE_FLAG(uint32_t, memcached_port);
 ABSL_DECLARE_FLAG(uint16_t, admin_port);
@@ -354,9 +367,37 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
   const auto& dir = absl::GetFlag(FLAGS_dir);
   const bool raft_mode = GetFlag(FLAGS_cluster_mode) == "raft";
   const auto role = GetFlag(FLAGS_raft_role);
-  if (raft_mode && role != "controller" && role != "data") {
-    LOG(ERROR) << "Expected --raft_role=controller or data";
+  if (raft_mode && role != "controller" && role != "data" && role != "queue") {
+    LOG(ERROR) << "Expected --raft_role=controller, data or queue";
     exit(1);
+  }
+  if (raft_mode && role == "queue") {
+#ifdef DFLY_USE_STREAM
+    if (GetFlag(FLAGS_port) != 0 || GetFlag(FLAGS_memcached_port) != 0) {
+      LOG(ERROR) << "Stream queue requires --port=0 and --memcached_port=0";
+      exit(1);
+    }
+#ifdef __linux__
+    const auto& user = GetFlag(FLAGS_user);
+    if (!user.empty() && !DropPrivilegesToUser(user, dir))
+      exit(1);
+#endif
+    auto status = stream::RunQueue(
+        {dir.empty() ? "." : dir, GetFlag(FLAGS_raft_cluster_id), GetFlag(FLAGS_raft_node_id),
+         GetFlag(FLAGS_raft_listen), GetFlag(FLAGS_raft_quorum_voters),
+         GetFlag(FLAGS_stream_listen), GetFlag(FLAGS_stream_voters), GetFlag(FLAGS_stream_queue_id),
+         GetFlag(FLAGS_stream_partition), GetFlag(FLAGS_stream_lease_ms),
+         GetFlag(FLAGS_stream_max_inflight), GetFlag(FLAGS_stream_max_log_bytes), GetPassword()},
+        pool, acceptor);
+    if (!status.ok()) {
+      LOG(ERROR) << status;
+      exit(1);
+    }
+    return;
+#else
+    LOG(ERROR) << "Stream queue requires Linux and WITH_RAFT_FOLLY=ON";
+    exit(1);
+#endif
   }
   if (raft_mode && role == "controller") {
 #ifdef __linux__

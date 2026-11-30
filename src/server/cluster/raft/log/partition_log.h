@@ -142,6 +142,14 @@ class PartitionLog {
   absl::StatusOr<std::string> Read(int64_t offset, int64_t max_offset, size_t max_bytes,
                                    int64_t* batch_start = nullptr) const;
 
+  // Pin a file for a bounded asynchronous read of one committed batch. The caller owns the fd.
+  struct ReadExtent {
+    int fd;
+    int64_t offset;
+  };
+  absl::StatusOr<ReadExtent> OpenReadExtent(int64_t record, int64_t max_offset, size_t batch_offset,
+                                            size_t size) const;
+
   // Truncation is permitted only at complete batch boundaries at or above the group HW.
   absl::Status TruncateTo(int64_t offset, int64_t high_watermark);
 

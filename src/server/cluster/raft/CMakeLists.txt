@@ -98,8 +98,10 @@ set(DFLY_RAFT_USE_FOLLY ${WITH_RAFT_FOLLY})
 configure_file(storage/io_config.h.in generated/raft_io_config.h)
 target_include_directories(dfly_raft_transport PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WITH_RAFT_FOLLY)
-  add_library(dfly_raft_folly storage/folly_io.cc transport/folly_rpc.cc)
+  add_library(dfly_raft_folly storage/folly_io.cc transport/folly_rpc.cc
+              ../../stream/listener.cc ../../stream/protocol.cc)
   target_compile_features(dfly_raft_folly PUBLIC cxx_std_20)
+  target_link_libraries(dfly_raft_folly PRIVATE OpenSSL::Crypto)
   if(TARGET Folly::folly_io_async_io_uring_backend)
     target_link_libraries(dfly_raft_folly PRIVATE Folly::folly_io_async_io_uring_backend
                           Folly::folly_io_async_scoped_event_base_thread

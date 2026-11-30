@@ -8,6 +8,7 @@
 #include <absl/random/random.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <tuple>
 
@@ -70,7 +71,7 @@ absl::Status Status(error_code ec, string_view operation) {
 
 protocol::Uuid TopicId(RaftGroup::Kind kind) {
   protocol::Uuid id{};
-  id.back() = kind == RaftGroup::Kind::kMetadata ? 1 : 2;
+  id.back() = 1 + static_cast<uint8_t>(kind);
   return id;
 }
 
@@ -108,7 +109,7 @@ class RaftGroup::Impl {
         kind_(kind),
         observer_(observer),
         apply_(std::move(apply)) {
-    if (kind == Kind::kData)
+    if (IsData())
       replication_.SetFetchWakeup([this] { fetch_changed_.notifyAll(); });
   }
 
@@ -143,7 +144,7 @@ class RaftGroup::Impl {
     if (kind_ == Kind::kData)
       LOG(INFO) << "Raft data acknowledgement mode: " << absl::GetFlag(FLAGS_raft_data_ack_mode);
 #ifdef __linux__
-    if (kind_ == Kind::kData && absl::GetFlag(FLAGS_raft_async_io)) {
+    if (kind_ == Kind::kQueue || (kind_ == Kind::kData && absl::GetFlag(FLAGS_raft_async_io))) {
 #if DFLY_RAFT_USE_FOLLY
       LOG(INFO) << "Raft group loop and file I/O: io_uring (Folly)";
 #else
@@ -197,11 +198,13 @@ class RaftGroup::Impl {
 #endif
 
     // Completion callbacks retain the log and its descriptors until both barriers drain.
-    RunOnWorker([&] {
-      CheckBufferedFlush(log_->FlushBuffered());
-      if (IsData())
-        DriveAdmission();
-    });
+    RunOnWorker(
+        [&] {
+          CheckBufferedFlush(log_->FlushBuffered());
+          if (IsData())
+            DriveAdmission();
+        },
+        IoAccess::kIdle, [&] { return outstanding_reads_ == 0; });
   }
 
   RpcHandlers Handlers();
@@ -310,6 +313,28 @@ class RaftGroup::Impl {
 #endif
   }
 
+  bool TryDispatch(function<void()> task) {
+#if DFLY_RAFT_USE_FOLLY
+    return !stopping_ && worker_.TryAdd(std::move(task));
+#else
+    return false;
+#endif
+  }
+
+  void Read(int fd, int64_t offset, span<char> dest, function<void(int)> done) {
+#if DFLY_RAFT_USE_FOLLY
+    ++outstanding_reads_;
+    worker_.io().Read(fd, offset, dest, [this, done = std::move(done)](int result) {
+      done(result);
+      --outstanding_reads_;
+      io_changed_.notifyAll();
+      WakeData();
+    });
+#else
+    done(-ENOTSUP);
+#endif
+  }
+
   absl::Status Visit(Operation operation, IoAccess access = IoAccess::kIdle) {
     return RunOnWorker(
         [&] {
@@ -347,7 +372,7 @@ class RaftGroup::Impl {
 
  private:
   bool IsData() const {
-    return kind_ == Kind::kData;
+    return kind_ != Kind::kMetadata;
   }
 
   Commit CommitState() const {
@@ -1033,7 +1058,7 @@ class RaftGroup::Impl {
               campaign_.state().role != QuorumRole::kFollower ||
               campaign_.state().election.leader_id != leader)
             return nullopt;
-          const auto max_bytes = kind_ == Kind::kData ? kMaxDataFetchBytes : kMaxFetchBytes;
+          const auto max_bytes = IsData() ? kMaxDataFetchBytes : kMaxFetchBytes;
 
           // Advertise receipt while the lane works, but do not park an obsolete applied offset
           // in a long poll. An empty immediate response waits for the local batch event below.
@@ -1224,6 +1249,7 @@ class RaftGroup::Impl {
   bool apply_needed_ = false;
   bool local_voter_ = false;
   bool encoding_ = false;
+  unsigned outstanding_reads_ = 0;
   fb2::EventCount fetch_changed_;
   fb2::EventCount commit_changed_;
   fb2::EventCount io_changed_;
@@ -1440,13 +1466,14 @@ absl::StatusOr<unique_ptr<RaftGroup>> RaftGroup::Open(const filesystem::path& di
       return absl::InvalidArgumentError("Invalid static voter endpoint");
     members.push_back({ReplicaKey{id}, ep});
   }
-  const string topic = kind == Kind::kMetadata ? kMetadataTopic : kDataTopic;
+  const string topic =
+      kind == Kind::kMetadata ? kMetadataTopic : (kind == Kind::kQueue ? kQueueTopic : kDataTopic);
   const auto mode = absl::GetFlag(FLAGS_raft_data_ack_mode);
   if (mode != "flush" && mode != "memory")
     return absl::InvalidArgumentError("raft_data_ack_mode must be flush or memory");
   auto group_dir = dir / (topic + "-" + to_string(partition));
   auto log = PartitionLog::Open(
-      group_dir, kind == Kind::kData ? absl::GetFlag(FLAGS_raft_data_segment_bytes) : 1U << 30,
+      group_dir, kind != Kind::kMetadata ? absl::GetFlag(FLAGS_raft_data_segment_bytes) : 1U << 30,
       kind == Kind::kData && mode == "memory" ? PartitionLog::AckMode::kMemory
                                               : PartitionLog::AckMode::kFlush);
   if (!log.ok())
@@ -1493,6 +1520,14 @@ void RaftGroup::SetDataDriver(DataDriver driver) {
 
 void RaftGroup::WakeData() {
   impl_->WakeData();
+}
+
+bool RaftGroup::TryDispatch(function<void()> task) {
+  return impl_->TryDispatch(std::move(task));
+}
+
+void RaftGroup::Read(int fd, int64_t offset, span<char> dest, function<void(int)> done) {
+  impl_->Read(fd, offset, dest, std::move(done));
 }
 
 void RaftGroup::SetApplyLane(ApplyStep step, function<bool()> busy) {

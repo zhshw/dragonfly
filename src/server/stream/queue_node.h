@@ -1,0 +1,38 @@
+// Copyright 2026, DragonflyDB authors. All rights reserved.
+// See LICENSE for licensing terms.
+//
+
+#pragma once
+
+#include <absl/status/status.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+namespace util {
+class AcceptServer;
+class ProactorPool;
+}  // namespace util
+
+namespace dfly::stream {
+
+struct QueueOptions {
+  std::filesystem::path dir;
+  std::string cluster_id;
+  int32_t node_id;
+  std::string raft_listen;
+  std::string raft_voters;
+  std::string listen;
+  std::string stream_voters;
+  std::string queue_id;
+  uint32_t partition;
+  uint32_t lease_ms;
+  uint32_t max_inflight;
+  uint64_t max_log_bytes;
+  std::string credential;
+};
+
+absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);
+
+}  // namespace dfly::stream

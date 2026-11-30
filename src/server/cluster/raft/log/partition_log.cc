@@ -728,6 +728,29 @@ absl::StatusOr<string> PartitionLog::Read(int64_t offset, int64_t max_offset, si
   return result;
 }
 
+absl::StatusOr<PartitionLog::ReadExtent> PartitionLog::OpenReadExtent(int64_t record,
+                                                                      int64_t max_offset,
+                                                                      size_t batch_offset,
+                                                                      size_t size) const {
+  if (!io_failure_.ok())
+    return io_failure_;
+  if (record < StartOffset() || record >= max_offset || max_offset > End().end_offset)
+    return absl::OutOfRangeError("Read outside the committed log");
+  auto batch =
+      upper_bound(batches_.begin(), batches_.end(), record,
+                  [](int64_t offset, const Batch& b) { return offset < b.end.end_offset; });
+  if (batch == batches_.end() || batch->end.end_offset > max_offset)
+    return absl::OutOfRangeError("Log batch is not committed");
+  size_t batch_size = batch->file_end - batch->file_start;
+  if (batch_offset > batch_size || size > batch_size - batch_offset)
+    return absl::DataLossError("Read extent outside the indexed batch");
+  int fd =
+      openat(dir_fd_, SegmentName(batch->segment_base).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd == -1)
+    return DiskError("Opening committed quorum log segment");
+  return ReadExtent{fd, batch->file_start + static_cast<int64_t>(batch_offset)};
+}
+
 absl::Status PartitionLog::TruncateTo(int64_t offset, int64_t hw) {
   if (IoPending())
     return absl::FailedPreconditionError("Drain quorum append before truncation");

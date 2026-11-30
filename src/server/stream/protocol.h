@@ -1,0 +1,112 @@
+// Copyright 2026, DragonflyDB authors. All rights reserved.
+// See LICENSE for licensing terms.
+//
+
+#pragma once
+
+#include <array>
+#include <concepts>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace dfly::stream {
+
+using Id = std::array<uint8_t, 16>;
+
+inline constexpr std::string_view kPreface = "DFLYSTRM";
+inline constexpr size_t kFrameHeaderSize = 16;
+inline constexpr uint32_t kMinFrame = 1024;
+inline constexpr uint32_t kMaxFrame = 4 << 20;
+inline constexpr uint32_t kMaxMessage = 1 << 20;
+inline constexpr uint32_t kMaxWaitMs = 5000;
+inline constexpr uint16_t kMaxBatch = 128;
+
+enum class Op : uint16_t { kHello = 1, kAuth, kInfo, kEnqueue, kTake, kAck };
+enum class Code : uint16_t {
+  kOk = 0,
+  kBadRequest = 1,
+  kUnsupportedVersion = 2,
+  kUnauthenticated = 3,
+  kUnknownPartition = 5,
+  kNotLeader = 6,
+  kUnavailable = 7,
+  kQueueFull = 8,
+  kOutcomeUnknown = 9,
+  kIdempotencyConflict = 10,
+  kStaleToken = 11,
+  kResponseTooSmall = 14,
+  kBusy = 15,
+};
+
+struct Resource {
+  Id queue{};
+  uint32_t partition = 0;
+  bool operator==(const Resource&) const = default;
+};
+
+class Reader {
+ public:
+  explicit Reader(std::string_view input) : input_(input) {
+  }
+
+  template <std::unsigned_integral T> bool Number(T* output) {
+    if (input_.size() < sizeof(T))
+      return false;
+    *output = 0;
+    for (unsigned char byte : input_.substr(0, sizeof(T)))
+      *output = T((*output << 8) | byte);
+    input_.remove_prefix(sizeof(T));
+    return true;
+  }
+
+  bool Bytes(size_t length, std::string_view* output);
+  bool Identifier(Id* output);
+  bool String(std::string_view* output);
+  bool Blob(std::string_view* output);
+
+  std::string_view remaining() const {
+    return input_;
+  }
+
+ private:
+  std::string_view input_;
+};
+
+template <std::unsigned_integral T> void Put(T value, std::string* output) {
+  for (size_t i = sizeof(T); i > 0; --i)
+    output->push_back(static_cast<char>(value >> ((i - 1) * 8)));
+}
+
+void PutId(const Id& value, std::string* output);
+void PutString(std::string_view value, std::string* output);
+void PutBlob(std::string_view value, std::string* output);
+
+struct Header {
+  uint32_t length;
+  Op op;
+  uint64_t correlation;
+};
+
+// Parse only a complete request header. Its length excludes the first four bytes.
+std::optional<Header> ParseHeader(std::string_view bytes, uint32_t limit);
+std::string EncodeResponse(Header request, std::string payload);
+std::string StatusPayload(Code code);
+std::string ErrorPayload(Code code, std::string_view message);
+
+struct Request {
+  Op op;
+  Resource resource;
+  Id request_id{};
+  std::vector<std::string> messages;
+  std::vector<Id> tokens;
+  uint16_t count = 0;
+  uint32_t max_response_bytes = 0;
+  uint32_t wait_ms = 0;
+};
+
+std::optional<Request> ParseRequest(Op op, std::string_view payload);
+
+}  // namespace dfly::stream

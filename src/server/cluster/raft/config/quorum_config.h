@@ -16,6 +16,7 @@ namespace dfly::cluster::raft {
 
 inline constexpr char kMetadataTopic[] = "__cluster_metadata";
 inline constexpr char kDataTopic[] = "__dragonfly_data";
+inline constexpr char kQueueTopic[] = "__dragonfly_queue";
 
 struct QuorumEndpoint {
   std::string host;

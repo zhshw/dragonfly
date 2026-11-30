@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 
 namespace dfly::cluster::raft {
@@ -28,6 +29,7 @@ class FollyIo {
   using QueueObserver = std::function<void(int64_t, int64_t)>;
   void Submit(int fd, int64_t offset, std::string_view bytes, std::function<bool(int)> done,
               QueueObserver queued = {});
+  void Read(int fd, int64_t offset, std::span<char> dest, std::function<void(int)> done);
 
   void Run(std::function<void()> task);
   void Drain();

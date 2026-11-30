@@ -121,6 +121,14 @@ class FollyIo::Impl {
     });
   }
 
+  void Read(int fd, int64_t offset, std::span<char> dest, std::function<void(int)> done) {
+    auto* loop = thread_.getEventBase();
+    loop->runInEventBaseThread([loop, fd, offset, dest, done = std::move(done)]() mutable {
+      auto* backend = static_cast<folly::IoUringBackend*>(loop->getBackend());
+      backend->queueRead(fd, dest.data(), dest.size(), offset, std::move(done));
+    });
+  }
+
  private:
   folly::ScopedEventBaseThread thread_;
   std::unique_ptr<Deadline> deadline_;
@@ -135,6 +143,10 @@ FollyIo::~FollyIo() = default;
 void FollyIo::Submit(int fd, int64_t offset, std::string_view bytes, std::function<bool(int)> done,
                      QueueObserver queued) {
   impl_->Submit(fd, offset, bytes, std::move(done), std::move(queued));
+}
+
+void FollyIo::Read(int fd, int64_t offset, std::span<char> dest, std::function<void(int)> done) {
+  impl_->Read(fd, offset, dest, std::move(done));
 }
 
 void FollyIo::Run(std::function<void()> task) {

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 
 #include "server/cluster/raft/bootstrap/raft_directory.h"
 #include "server/cluster/raft/config/quorum_config.h"
@@ -33,7 +34,7 @@ class Batch;
 // All partition state, including application and I/O completion callbacks, runs on its worker.
 class RaftGroup {
  public:
-  enum class Kind { kMetadata, kData };
+  enum class Kind { kMetadata, kData, kQueue };
   struct State {
     const ElectionCampaign& election;
     FetchReplication& replication;
@@ -70,6 +71,13 @@ class RaftGroup {
   // Called on the serial group owner; return remote timings to that owner before publishing.
   std::shared_ptr<trace::Batch> NewTraceBatch();
   void WakeData();
+
+  // Used by the Folly client listener to hand off without blocking its EventBase.
+  bool TryDispatch(std::function<void()> task);
+
+  // Called on the group owner. The caller owns the descriptor and buffer until completion.
+  // Join drains submitted reads along with the WAL operations.
+  void Read(int fd, int64_t offset, std::span<char> dest, std::function<void(int)> done);
 
   using ApplyStep = std::function<absl::StatusOr<int64_t>(const PartitionLog&, int64_t)>;
   void SetApplyLane(ApplyStep step, std::function<bool()> busy);
