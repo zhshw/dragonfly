@@ -31,6 +31,7 @@ struct QueueOptions {
   uint32_t max_inflight;
   uint64_t max_log_bytes;
   std::string credential;
+  std::string nats_listen;
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);

@@ -71,7 +71,9 @@ absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw) {
       for (const auto& record : records) {
         if (!record.value)
           return absl::DataLossError("Queue record missing its value");
-        if (auto status = ApplyRecord(*record.value, record.offset, bytes->data()); !status.ok())
+        if (auto status =
+                ApplyRecord(*record.value, record.offset, batch->timestamp_ms, bytes->data());
+            !status.ok())
           return status;
       }
     }
@@ -81,7 +83,8 @@ absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw) {
   return absl::OkStatus();
 }
 
-absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, const char* batch) {
+absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t enqueued_ms,
+                                     const char* batch) {
   Reader input(value);
   uint8_t version, kind;
   if (!input.Number(&version) || version != kRecordVersion || !input.Number(&kind))
@@ -98,7 +101,7 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, const ch
   bool valid = false;
   switch (type) {
     case Record::kEnqueue:
-      valid = ApplyEnqueue(value, offset, batch, &input);
+      valid = ApplyEnqueue(value, offset, enqueued_ms, batch, &input);
       break;
     case Record::kLease:
       valid = ApplyLease(&input);
@@ -114,7 +117,8 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, const ch
                                             : absl::DataLossError("Invalid queue state transition");
 }
 
-bool QueueState::ApplyEnqueue(string_view value, int64_t offset, const char* batch, Reader* input) {
+bool QueueState::ApplyEnqueue(string_view value, int64_t offset, uint64_t enqueued_ms,
+                              const char* batch, Reader* input) {
   Id id;
   uint16_t count;
   if (!input->Identifier(&id) || !input->Number(&count) || count == 0 || count > kMaxBatch ||
@@ -126,8 +130,8 @@ bool QueueState::ApplyEnqueue(string_view value, int64_t offset, const char* bat
     string_view body;
     if (!input->Blob(&body) || body.size() > kMaxMessage)
       return false;
-    messages.emplace(next_sequence,
-                     Message{offset, size_t(body.data() - batch), uint32_t(body.size())});
+    messages.emplace(next_sequence, Message{offset, size_t(body.data() - batch),
+                                            uint32_t(body.size()), enqueued_ms});
     ready.insert(next_sequence++);
   }
   return true;
@@ -137,7 +141,8 @@ bool QueueState::ApplyLease(Reader* input) {
   uint64_t expires_at;
   uint16_t count;
   if (!input->Number(&expires_at) || expires_at == 0 || !input->Number(&count) || count == 0 ||
-      count > kMaxBatch || leased.size() + count > policy.max_inflight) {
+      count > kMaxBatch || leased.size() + count > policy.max_inflight ||
+      count > numeric_limits<uint64_t>::max() - next_delivery) {
     return false;
   }
   for (uint16_t i = 0; i < count; ++i) {
@@ -151,6 +156,7 @@ bool QueueState::ApplyLease(Reader* input) {
     ++message.attempt;
     message.expires_at = expires_at;
     expirations.emplace(expires_at, token);
+    ++next_delivery;
   }
   return true;
 }

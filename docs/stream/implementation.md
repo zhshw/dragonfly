@@ -22,12 +22,18 @@
 
 优先扩展已有日志、恢复标记、快照和 quorum 测试。新增队列测试聚焦新状态机与协议。现有集成夹具包含三票切主、recovery、snapshot transfer 和网络阻断，可复用进程管理、故障注入和 DescribeQuorum 探针。 [数据组夹具](../../tests/integration/raft_data_group_test.py) · [落后副本](../../tests/integration/raft_snapshot_stall_test.py) · [Raft 验收命令](../cluster/todos.md#复现命令)
 
-第一阶段在 Linux 上用 `WITH_RAFT_FOLLY=ON` 构建后运行下列命令。用例会准备三个独立目录、启动三个进程并直接连接 Stream 端口。它同时给出静态 voter 配置、`--stream_queue_id`、`--stream_listen` 和开发期认证的启动样例。 [Stream 进程用例](../../tests/integration/stream_queue_test.py)
+在 Linux 上用 `WITH_RAFT_FOLLY=ON` 构建，安装 Go 1.26 或更新版本。Go 测试会准备三个独立目录、启动三个真实进程并发现当前 leader。原生协议和 NATS 入口共用三副本夹具。 [进程夹具](../../tests/integration/stream/cluster_test.go) · [原生协议测试](../../tests/integration/stream/native_test.go) · [NATS 测试](../../tests/integration/stream/nats_test.go)
 
 ```sh
-ninja -C build-dbg dragonfly raft_storage
-DRAGONFLY_PATH=build-dbg/dragonfly python3 tests/integration/stream_queue_test.py -v
+ninja -C build-dbg dragonfly raft_storage nats_session_test
+ctest --test-dir build-dbg --output-on-failure -R '^nats_session_test$'
+cd tests/integration/stream
+GOWORK=off go test -v -count=1 ./...
 ```
+
+测试默认使用仓库根目录的 `build-dbg/dragonfly`，可用 `DRAGONFLY_PATH` 指定其他构建的二进制绝对路径。`raft_storage` 位于同一目录。`-run TestNATSThreeReplicas` 可单独运行官方 `nats.go v1.55.0` 验收。
+
+队列进程可用 `--stream_nats_listen=127.0.0.1:<port>` 启用独立兼容端口，凭据为用户 `stream` 和 `--requirepass`。当前支持预置的 `WORK`、`WORKERS` 和 `work.tasks`，通过 `nats.Bind` 绑定并调用 `PublishMsg`、`Fetch`、`AckSync`。用例通过原生 `INFO` 找到新 leader，再建立 NATS 连接。过期 token 的 `AckSync` 返回 `nats.ErrNoResponders`。 [NATS 会话](../../src/server/stream/nats_session.cc)
 
 | 场景 | 判据 |
 | --- | --- |

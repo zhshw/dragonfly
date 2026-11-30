@@ -105,6 +105,9 @@ struct Request {
   uint16_t count = 0;
   uint32_t max_response_bytes = 0;
   uint32_t wait_ms = 0;
+
+  // The in-process NATS adapter requests delivery metadata; the Stream wire layout stays fixed.
+  bool nats_metadata = false;
 };
 
 std::optional<Request> ParseRequest(Op op, std::string_view payload);

@@ -24,6 +24,7 @@ struct BatchInfo {
   int64_t base_offset;
   LogPosition end;
   bool control;
+  int64_t timestamp_ms = 0;
 };
 
 struct RecordView {

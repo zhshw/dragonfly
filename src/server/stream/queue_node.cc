@@ -19,6 +19,7 @@
 #include "server/cluster/raft/runtime/group.h"
 #include "server/cluster/raft/transport/raft_listener.h"
 #include "server/stream/listener.h"
+#include "server/stream/nats_session.h"
 #include "server/stream/queue_state.h"
 #include "util/accept_server.h"
 #include "util/fibers/pool.h"
@@ -38,17 +39,20 @@ constexpr auto kCommitTimeout = seconds(5);
 constexpr uint64_t kControlBytesPerMessage = kMaxAttempts * 2 * 160;
 constexpr uint64_t kLogHeadroom = 64 << 10;
 constexpr uint32_t kDeliveryFields = 8 + 16 + 4 + 8 + 4;
+constexpr uint32_t kNatsDeliveryFields = 3 * sizeof(uint64_t);
 using TimePoint = steady_clock::time_point;
 
 uint64_t WallMs() {
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
-string Sequences(uint64_t first, uint16_t count) {
+string Sequences(uint64_t first, uint16_t count, optional<bool> duplicate = nullopt) {
   auto reply = StatusPayload(Code::kOk);
   Put(count, &reply);
   for (uint16_t i = 0; i < count; ++i)
     Put(first + i, &reply);
+  if (duplicate)
+    Put<uint8_t>(*duplicate, &reply);
   return reply;
 }
 
@@ -203,7 +207,7 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
   if (existing != state_.enqueues.end()) {
     const auto& r = existing->second;
     reply(r.digest == Digest(value)
-              ? Sequences(r.first, r.count)
+              ? Sequences(r.first, r.count, request.nats_metadata ? optional{true} : nullopt)
               : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
     return;
   }
@@ -218,7 +222,8 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
     return;
   }
   Propose(raft_state, std::move(value), std::move(reply),
-          Sequences(state_.next_sequence, request.count));
+          Sequences(state_.next_sequence, request.count,
+                    request.nats_metadata ? optional{false} : nullopt));
 }
 
 void Queue::Ack(RaftGroup::State raft_state, const Request& request, Listener::Reply reply) {
@@ -264,12 +269,14 @@ void Queue::StartTake(RaftGroup::State state, ClientRequest client) {
   size_t count =
       min<size_t>(client.request.count, state_.policy.max_inflight - state_.leased.size());
   uint32_t size = 4;
+  const uint32_t fields =
+      kDeliveryFields + (client.request.nats_metadata ? kNatsDeliveryFields : 0);
   vector<Delivery> deliveries;
   for (uint64_t sequence : state_.ready) {
     if (deliveries.size() == count)
       break;
     const auto& message = state_.messages.at(sequence);
-    uint32_t required = size + kDeliveryFields + message.length;
+    uint32_t required = size + fields + message.length;
     if (required > client.request.max_response_bytes) {
       if (deliveries.empty()) {
         auto reply = ErrorPayload(Code::kResponseTooSmall, "First queue message exceeds budget");
@@ -345,6 +352,7 @@ void Queue::ContinueTake(RaftGroup::State state, bool leader) {
   Put(count, &value);
   auto reply = StatusPayload(Code::kOk);
   Put(count, &reply);
+  uint64_t delivery_sequence = state_.next_delivery;
   for (const auto& delivery : take.deliveries) {
     Put(delivery.sequence, &value);
     PutId(delivery.token, &value);
@@ -353,6 +361,11 @@ void Queue::ContinueTake(RaftGroup::State state, bool leader) {
     Put(delivery.message.attempt + 1, &reply);
     Put(deadline, &reply);
     PutBlob(delivery.body, &reply);
+    if (take.client.request.nats_metadata) {
+      Put(delivery_sequence++, &reply);
+      Put(delivery.message.enqueued_ms, &reply);
+      Put<uint64_t>(state_.ready.size() - count, &reply);
+    }
   }
   auto send = std::move(take.client.reply);
   take_.reset();
@@ -502,6 +515,15 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
       return absl::InvalidArgumentError("Queue prototype requires distinct loopback endpoints");
     }
   }
+  optional<raft::QuorumEndpoint> nats_address;
+  if (!options.nats_listen.empty()) {
+    auto parsed = raft::ParseBootstrapServers(options.nats_listen);
+    if (!parsed.ok() || parsed->size() != 1 || parsed->front().host != "127.0.0.1" ||
+        parsed->front().port == 0 || ports.contains(parsed->front().port)) {
+      return absl::InvalidArgumentError("NATS listener requires a distinct loopback endpoint");
+    }
+    nats_address = parsed->front();
+  }
   if (options.credential.empty() || options.credential.size() > 1024 ||
       options.partition > INT32_MAX || options.lease_ms < 100 || options.lease_ms > 3600000 ||
       options.max_inflight == 0 || options.max_inflight > 65536 ||
@@ -513,9 +535,14 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
                             options.max_inflight,
                             options.max_log_bytes};
   Queue queue(policy, std::move(*addresses));
-  Listener stream(std::move(options.credential), [&](auto request, auto closed, auto reply) {
+  auto submit = [&](auto request, auto closed, auto reply) {
     return queue.Submit(std::move(request), std::move(closed), std::move(reply));
-  });
+  };
+  Listener stream(options.credential, submit);
+  optional<Listener> nats;
+  if (nats_address)
+    nats.emplace(std::move(options.credential), submit,
+                 NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight});
   auto opened =
       RaftGroup::Open(options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters,
                       false, [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); });
@@ -536,6 +563,15 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
     peers.Stop();
     return absl::ErrnoToStatus(ec.value(), "Binding Stream listener");
   }
+  if (nats) {
+    if (auto ec = nats->Listen(nats_address->host, nats_address->port); ec) {
+      stream.Stop();
+      peers.Stop();
+      return absl::ErrnoToStatus(ec.value(), "Binding NATS compatibility listener");
+    }
+    LOG(INFO) << "Stream NATS I/O: Folly AsyncIoUringSocket / IoUringBackend on "
+              << nats_address->host << ":" << nats_address->port;
+  }
   LOG(INFO) << "Stream client I/O: Folly AsyncIoUringSocket / IoUringBackend on "
             << listen->front().host << ":" << listen->front().port;
 
@@ -544,6 +580,8 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
   acceptor->Run();
   group.Start(pool->GetNextProactor());
   stopped.Wait();
+  if (nats)
+    nats->Stop();
   stream.Stop();
   group.RequestStop();
   peers.Stop();

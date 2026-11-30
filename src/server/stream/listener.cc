@@ -17,6 +17,8 @@
 #include <map>
 #include <set>
 
+#include "server/stream/nats_session.h"
+
 namespace dfly::stream {
 using namespace std;
 
@@ -43,6 +45,8 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     Connection(Impl* server, uint64_t id, folly::NetworkSocket fd)
         : server(server), id(id), socket(new folly::AsyncIoUringSocket(server->Loop(), fd)) {
       socket->setSendTimeout(kSendTimeoutMs);
+      if (server->nats_)
+        nats.emplace(*server->nats_, server->credential_);
     }
 
     void getReadBuffer(void** bytes, size_t* size) override {
@@ -62,9 +66,9 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
 
     void Process() {
       auto self = shared_from_this();
-      if (!socket)
+      if (!socket || close_after_output)
         return;
-      if (phase == Phase::kPreface) {
+      if (!nats && phase == Phase::kPreface) {
         if (input.size() < kPreface.size())
           return;
         if (!input.starts_with(kPreface))
@@ -76,6 +80,23 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       while (inflight.size() < kMaxRequests && output_bytes < kOutputLimit / 2) {
         string_view bytes(input);
         bytes.remove_prefix(consumed);
+        if (nats) {
+          auto action = nats->Next(bytes);
+          if (action.consumed == 0 && !action.close_after_output)
+            break;
+          close_after_output = action.close_after_output;
+          QueueOutput(0, std::move(action.output));
+          if (!socket)
+            return;
+          if (close_after_output)
+            break;
+          if (action.work)
+            DispatchNats(std::move(*action.work));
+          if (!socket)
+            return;
+          consumed += action.consumed;
+          continue;
+        }
         if (bytes.size() < kFrameHeaderSize)
           break;
         auto header = ParseHeader(bytes, frame_limit);
@@ -95,9 +116,32 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       if (input.size() > kMaxFrame + input_buffer.size())
         return Close();
       auto* callback =
-          (inflight.size() < kMaxRequests && output_bytes < kOutputLimit / 2) ? this : nullptr;
+          !close_after_output && inflight.size() < kMaxRequests && output_bytes < kOutputLimit / 2
+              ? this
+              : nullptr;
       if (socket->getReadCallback() != callback)
         socket->setReadCB(callback);
+    }
+
+    void DispatchNats(NatsSession::Work work) {
+      const uint64_t correlation = ++last_nats_request;
+      inflight.insert(correlation);
+      weak_ptr<Connection> weak = shared_from_this();
+      if (!server->handler_(
+              std::move(work.request), closed,
+              [weak, loop = server->Loop(), correlation,
+               reply = work.reply](string result) mutable {
+                loop->runInEventBaseThreadAlwaysEnqueue(
+                    [weak, correlation, reply = std::move(reply), result = std::move(result)] {
+                      if (auto conn = weak.lock();
+                          conn && conn->socket && !conn->close_after_output) {
+                        conn->QueueOutput(correlation, conn->nats->Complete(reply, result));
+                        conn->Process();
+                      }
+                    });
+              })) {
+        QueueOutput(correlation, nats->Complete(work.reply, StatusPayload(Code::kBusy)));
+      }
     }
 
     void Dispatch(Header header, string_view payload) {
@@ -165,11 +209,18 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     void ReplyTo(Header header, string payload) {
       if (payload.size() + kFrameHeaderSize - 4 > frame_limit)
         return Close();
-      auto response = EncodeResponse(header, std::move(payload));
+      QueueOutput(header.correlation, EncodeResponse(header, std::move(payload)));
+    }
+
+    void QueueOutput(uint64_t correlation, string response) {
+      if (response.empty()) {
+        inflight.erase(correlation);
+        return;
+      }
       if (response.size() > kOutputLimit - output_bytes)
         return Close();
       output_bytes += response.size();
-      output.emplace_back(header.correlation, std::move(response));
+      output.emplace_back(correlation, std::move(response));
       ScheduleFlush();
     }
 
@@ -205,6 +256,8 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       writing_ids.clear();
       output_bytes -= writing_bytes;
       writing_bytes = 0;
+      if (close_after_output && output.empty())
+        return Close();
       ScheduleFlush();
       Process();
     }
@@ -238,11 +291,14 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     size_t output_bytes = 0;
     size_t writing_bytes = 0;
     bool flush_scheduled = false;
+    bool close_after_output = false;
+    uint64_t last_nats_request = 0;
+    optional<NatsSession> nats;
   };
 
  public:
-  Impl(string credential, Handler handler)
-      : credential_(std::move(credential)), handler_(std::move(handler)) {
+  Impl(string credential, Handler handler, optional<NatsConfig> nats = nullopt)
+      : credential_(std::move(credential)), handler_(std::move(handler)), nats_(std::move(nats)) {
   }
 
   folly::EventBase* Loop() {
@@ -253,6 +309,7 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     error_code error;
     Loop()->runInEventBaseThreadAndWait([&] {
       try {
+        port_ = port;
         socket_ = folly::AsyncServerSocket::newSocket(Loop());
         socket_->bind(folly::SocketAddress(host, port));
         socket_->listen(64);
@@ -281,22 +338,31 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     connections_.emplace(next_id_, connection);
     if (connections_.size() > kMaxConnections)
       connection->Close();
-    else
+    else {
+      if (connection->nats)
+        connection->QueueOutput(0, connection->nats->ConnectInfo(port_));
       connection->socket->setReadCB(connection.get());
+    }
   }
   void acceptError(const exception&) noexcept override {
   }
 
   const string credential_;
   Handler handler_;
+  optional<NatsConfig> nats_;
   folly::ScopedEventBaseThread thread_{Options(), nullptr, "stream-listen-uring"};
   shared_ptr<folly::AsyncServerSocket> socket_;
   map<uint64_t, shared_ptr<Connection>> connections_;
   uint64_t next_id_ = 0;
+  uint16_t port_ = 0;
 };
 
 Listener::Listener(string credential, Handler handler)
     : impl_(make_unique<Impl>(std::move(credential), std::move(handler))) {
+}
+
+Listener::Listener(string credential, Handler handler, const NatsConfig& nats)
+    : impl_(make_unique<Impl>(std::move(credential), std::move(handler), nats)) {
 }
 
 Listener::~Listener() {

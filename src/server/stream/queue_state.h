@@ -32,6 +32,7 @@ struct Message {
   int64_t offset;
   size_t body_offset;
   uint32_t length;
+  uint64_t enqueued_ms;
   uint32_t attempt = 0;
   uint64_t expires_at = 0;
 };
@@ -59,6 +60,7 @@ class QueueState {
   int64_t applied = 0;
   uint64_t log_bytes = 0;
   uint64_t next_sequence = 1;
+  uint64_t next_delivery = 1;
   std::map<uint64_t, Message> messages;
   std::set<uint64_t> ready;
   std::map<Id, uint64_t> leased;
@@ -67,8 +69,10 @@ class QueueState {
   std::set<Id> acknowledged;
 
  private:
-  absl::Status ApplyRecord(std::string_view value, int64_t offset, const char* batch);
-  bool ApplyEnqueue(std::string_view value, int64_t offset, const char* batch, Reader* reader);
+  absl::Status ApplyRecord(std::string_view value, int64_t offset, uint64_t enqueued_ms,
+                           const char* batch);
+  bool ApplyEnqueue(std::string_view value, int64_t offset, uint64_t enqueued_ms, const char* batch,
+                    Reader* reader);
   bool ApplyLease(Reader* reader);
   bool FinishLease(Record type, Reader* reader);
 };

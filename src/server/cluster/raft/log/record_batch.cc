@@ -218,7 +218,8 @@ absl::StatusOr<BatchInfo> DecodeRecordBatch(std::string_view batch, std::vector<
     return absl::DataLossError("Trailing bytes after final record");
   if (out)
     *out = std::move(records);
-  return BatchInfo{base, {epoch, base + count}, control};
+  return BatchInfo{
+      base, {epoch, base + count}, control, bit_cast<int64_t>(be::Load64(batch.data() + 27))};
 }
 
 absl::StatusOr<std::string> MakeDataBatch(int64_t offset, int32_t epoch, int64_t timestamp_ms,
