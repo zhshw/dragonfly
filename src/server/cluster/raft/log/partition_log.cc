@@ -37,6 +37,25 @@ PartitionLog::~PartitionLog() {
     close(dir_fd_);
 }
 
+absl::StatusOr<uint64_t> PartitionLog::StorageBytes() const {
+  uint64_t bytes = 0;
+  error_code ec;
+  fs::directory_iterator files(dir_, ec);
+  for (; !ec && files != fs::directory_iterator(); files.increment(ec)) {
+    auto name = files->path().filename().string();
+    if (!name.ends_with(".log") && !name.ends_with(".checkpoint") &&
+        !name.ends_with(".checkpoint.part") && !name.ends_with(".checkpoint.deleted")) {
+      continue;
+    }
+    auto size = files->file_size(ec);
+    if (!ec)
+      bytes += size;
+  }
+  if (ec)
+    return absl::ErrnoToStatus(ec.value(), "Measuring quorum log and snapshot space");
+  return bytes;
+}
+
 absl::StatusOr<std::unique_ptr<PartitionLog>> PartitionLog::Open(const filesystem::path& dir,
                                                                  size_t segment_bytes,
                                                                  AckMode ack_mode) {

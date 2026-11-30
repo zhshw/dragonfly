@@ -62,6 +62,19 @@ bool PartitionLog::IsLocalBoundary(LogPosition id) const {
   return it != batches_.end() && it->end == id;
 }
 
+optional<LogPosition> PartitionLog::ClosedSegmentCut(int64_t bound) const {
+  auto next = upper_bound(segment_bases_.begin(), segment_bases_.end(), bound);
+  if (next == segment_bases_.begin() || *prev(next) <= StartOffset())
+    return nullopt;
+  const int64_t cut = *prev(next);
+  auto batch =
+      lower_bound(batches_.begin(), batches_.end(), cut,
+                  [](const Batch& b, int64_t offset) { return b.end.end_offset < offset; });
+  if (batch == batches_.end() || batch->end.end_offset != cut)
+    return nullopt;
+  return batch->end;
+}
+
 absl::Status PartitionLog::InstallSnapshot(SnapshotWriter* writer, int64_t hw,
                                            const SnapshotValidator& validate) {
   if (!io_failure_.ok())

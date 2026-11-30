@@ -149,6 +149,9 @@ class FetchReplication {
   // Resume polling after the owner has atomically installed the requested snapshot.
   [[nodiscard]] absl::Status SnapshotInstalled(LogPosition snapshot_id);
 
+  // The owner stops voting and serving after a failure that makes local storage untrustworthy.
+  absl::Status DurableFailure(absl::Status status);
+
  private:
   trace::Gate FlushGate(int32_t source_id, uint64_t sequence,
                         const protocol::FetchResponse& response) const;
@@ -162,7 +165,6 @@ class FetchReplication {
   void PublishWritten(std::string_view batches, size_t first_batch_size);
   absl::Status Appended(std::string_view batches);
   ParkedFetch::Tail CurrentFetchTail() const;
-  absl::Status DurableFailure(absl::Status status);
 
   ElectionCampaign& campaign_;
   EpochControl& epochs_;

@@ -48,7 +48,7 @@ class RaftGroup {
   static absl::StatusOr<std::unique_ptr<RaftGroup>> Open(
       const std::filesystem::path& dir, const RaftDirectoryIdentity& identity, Kind kind,
       int32_t partition, const VoterConnections& voters, bool observer = false,
-      ApplyCommitted apply = {}, SnapshotValidator validate = {});
+      ApplyCommitted apply = {}, SnapshotValidator validate = {}, size_t max_segment_bytes = 0);
   ~RaftGroup();
   void Start(util::fb2::ProactorBase* owner);
   void RequestStop();

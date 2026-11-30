@@ -14,7 +14,7 @@
 
 ## 实现顺序
 
-单分区原型通过 Folly 读取已提交正文，采用 leader 异步普通追加和现有 follower 同步追加。原型达到磁盘预算后停止接收新正文。 [实现清单](todos.md)
+单分区通过 Folly 读取已提交正文，采用 leader 异步普通追加和 follower 同步追加。磁盘预算不足时拒绝新正文，保留租约与确认所需空间。队列按已提交的 `TrimPrefix` 回收终态消息的旧段后恢复写入。 [实现清单](todos.md) · [回收设计](storage.md)
 
 多分区控制面要支持分区创建、查询和成员调整的幂等流程。队列元数据走专用记录，slot 分配和 Redis node 约束继续服务 KV。控制组决定期望布局，分区项中的 active voter 和 term 由数据组已提交状态决定。动态扩分区需要约定生产者的分区键映射和待重试请求的原分区。删除队列需要先收紧写入和投递、提交终止，再由各副本验证身份后释放目录。跨队列原子操作、多个独立消费组、跨分区 DLQ、长期回放等可按实际需求单独排期。
 
@@ -25,13 +25,15 @@
 在 Linux 上用 `WITH_RAFT_FOLLY=ON` 构建，安装 Go 1.26 或更新版本。Go 测试会准备三个独立目录、启动三个真实进程并发现当前 leader。原生协议和 NATS 入口共用三副本夹具。 [进程夹具](../../tests/integration/stream/cluster_test.go) · [原生协议测试](../../tests/integration/stream/native_test.go) · [NATS 测试](../../tests/integration/stream/nats_test.go)
 
 ```sh
-ninja -C build-dbg dragonfly raft_storage nats_session_test
-ctest --test-dir build-dbg --output-on-failure -R '^nats_session_test$'
+ninja -C build-dbg dragonfly raft_storage nats_session_test queue_state_test
+ctest --test-dir build-dbg --output-on-failure -R '^(nats_session_test|queue_state_test)$'
 cd tests/integration/stream
 GOWORK=off go test -v -count=1 ./...
 ```
 
 测试默认使用仓库根目录的 `build-dbg/dragonfly`，可用 `DRAGONFLY_PATH` 指定其他构建的二进制绝对路径。`raft_storage` 位于同一目录。`-run TestNATSThreeReplicas` 可单独运行官方 `nats.go v1.55.0` 验收。
+
+`-run TestNATSLogReclamation` 用小段和小配额触发真实回收。Go 测试用 `cc` 构建一个仅加载到测试进程的故障辅助库，在发布日志起点前、起点落盘后，以及落后副本重置到快照但尚未拉取尾部日志时停止进程。重启后验证 ACK 回执、同 ID 去重、可用容量和剩余任务正文。 [回收进程用例](../../tests/integration/stream/retention_test.go)
 
 队列进程可用 `--stream_nats_listen=127.0.0.1:<port>` 启用独立兼容端口，凭据为用户 `stream` 和 `--requirepass`。当前支持预置的 `WORK`、`WORKERS` 和 `work.tasks`，通过 `nats.Bind` 绑定并调用 `PublishMsg`、`Fetch`、`AckSync`。用例通过原生 `INFO` 找到新 leader，再建立 NATS 连接。过期 token 的 `AckSync` 返回 `nats.ErrNoResponders`。 [NATS 会话](../../src/server/stream/nats_session.cc)
 

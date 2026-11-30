@@ -40,6 +40,12 @@ type cluster struct {
 	id     string
 	queue  [16]byte
 	nodes  [replicas]node
+	config clusterConfig
+}
+
+type clusterConfig struct {
+	args []string
+	env  []string
 }
 
 func require(t *testing.T, err error) {
@@ -75,6 +81,11 @@ func reserveAddresses(t *testing.T, count int) []string {
 
 func newCluster(t *testing.T, withNATS bool) *cluster {
 	t.Helper()
+	return newConfiguredCluster(t, withNATS, clusterConfig{})
+}
+
+func newConfiguredCluster(t *testing.T, withNATS bool, config clusterConfig) *cluster {
+	t.Helper()
 	binary := os.Getenv("DRAGONFLY_PATH")
 	if binary == "" {
 		binary = "../../../build-dbg/dragonfly"
@@ -89,7 +100,7 @@ func newCluster(t *testing.T, withNATS bool) *cluster {
 
 	root := t.TempDir()
 	id := newID()
-	c := &cluster{t: t, binary: binary, id: base64.RawURLEncoding.EncodeToString(id[:]), queue: newID()}
+	c := &cluster{t: t, binary: binary, id: base64.RawURLEncoding.EncodeToString(id[:]), queue: newID(), config: config}
 	t.Cleanup(func() {
 		c.stopAll(false)
 		if t.Failed() {
@@ -141,7 +152,10 @@ func (c *cluster) start(i int) {
 	log, err := os.OpenFile(n.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	require(c.t, err)
 	defer log.Close()
-	cmd := exec.Command(c.binary, args...)
+	cmd := exec.Command(c.binary, append(args, c.config.args...)...)
+	if len(c.config.env) != 0 {
+		cmd.Env = append(os.Environ(), c.config.env...)
+	}
 	cmd.Stdout, cmd.Stderr = log, log
 	require(c.t, cmd.Start())
 	n.process, n.done = cmd.Process, make(chan struct{})

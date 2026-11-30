@@ -15,8 +15,10 @@ add_executable(dragonfly dfly_main.cc version_monitor.cc cluster/raft/runtime/da
 add_custom_target(check_dfly WORKING_DIRECTORY .. COMMAND ctest -L DFLY)
 cxx_link(dragonfly base dragonfly_lib cloud_lib dfly_raft_transport)
 if(WITH_RAFT_FOLLY)
-  target_sources(dragonfly PRIVATE stream/queue_node.cc stream/queue_state.cc)
+  target_sources(dragonfly PRIVATE stream/queue_node.cc stream/queue_snapshot.cc stream/queue_state.cc)
   target_compile_definitions(dragonfly PRIVATE DFLY_USE_STREAM)
+  helio_cxx_test(stream/queue_state_test dfly_raft dfly_raft_folly LABELS DFLY)
+  target_sources(queue_state_test PRIVATE stream/queue_snapshot.cc stream/queue_state.cc)
 endif()
 
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND CMAKE_BUILD_TYPE STREQUAL "Release")

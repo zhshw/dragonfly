@@ -26,7 +26,7 @@ struct QueuePolicy {
   uint64_t max_log_bytes;
 };
 
-enum class Record : uint8_t { kInit = 1, kEnqueue, kLease, kAck, kExpire };
+enum class Record : uint8_t { kInit = 1, kEnqueue, kLease, kAck, kExpire, kTrimPrefix };
 
 struct Message {
   int64_t offset;
@@ -53,11 +53,20 @@ class QueueState {
   explicit QueueState(QueuePolicy policy);
 
   std::string Initialization() const;
-  absl::Status Apply(const cluster::raft::PartitionLog& log, int64_t hw);
+  // Historical snapshot replay can yield between whole batches. Live apply drains to hw.
+  absl::Status Apply(const cluster::raft::PartitionLog& log, int64_t hw,
+                     size_t replay_bytes = SIZE_MAX);
+  int64_t ProtectedOffset() const;
+  bool Recovered() const;
 
-  const QueuePolicy policy;
+  QueuePolicy policy;
   bool initialized = false;
+  int64_t initialization_end = 0;
   int64_t applied = 0;
+  int64_t trim_cut = 0;
+  int64_t trim_end = 0;
+  int64_t recovery_cut = 0;
+  int64_t recovery_end = 0;
   uint64_t log_bytes = 0;
   uint64_t next_sequence = 1;
   uint64_t next_delivery = 1;

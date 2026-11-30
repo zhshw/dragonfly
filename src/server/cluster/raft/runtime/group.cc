@@ -1451,12 +1451,10 @@ RaftGroup::RaftGroup(unique_ptr<Impl> impl) : impl_(std::move(impl)) {
 }
 RaftGroup::~RaftGroup() = default;
 
-absl::StatusOr<unique_ptr<RaftGroup>> RaftGroup::Open(const filesystem::path& dir,
-                                                      const RaftDirectoryIdentity& identity,
-                                                      Kind kind, int32_t partition,
-                                                      const VoterConnections& voters, bool observer,
-                                                      ApplyCommitted apply,
-                                                      SnapshotValidator validate) {
+absl::StatusOr<unique_ptr<RaftGroup>> RaftGroup::Open(
+    const filesystem::path& dir, const RaftDirectoryIdentity& identity, Kind kind,
+    int32_t partition, const VoterConnections& voters, bool observer, ApplyCommitted apply,
+    SnapshotValidator validate, size_t max_segment_bytes) {
   if (partition < 0 || voters.empty() || (kind == Kind::kMetadata && partition != 0) ||
       (observer && (kind != Kind::kMetadata || voters.contains(identity.node_id))))
     return absl::InvalidArgumentError("Invalid quorum partition, local role or voter set");
@@ -1472,10 +1470,14 @@ absl::StatusOr<unique_ptr<RaftGroup>> RaftGroup::Open(const filesystem::path& di
   if (mode != "flush" && mode != "memory")
     return absl::InvalidArgumentError("raft_data_ack_mode must be flush or memory");
   auto group_dir = dir / (topic + "-" + to_string(partition));
-  auto log = PartitionLog::Open(
-      group_dir, kind != Kind::kMetadata ? absl::GetFlag(FLAGS_raft_data_segment_bytes) : 1U << 30,
-      kind == Kind::kData && mode == "memory" ? PartitionLog::AckMode::kMemory
-                                              : PartitionLog::AckMode::kFlush);
+  size_t segment_bytes =
+      kind != Kind::kMetadata ? absl::GetFlag(FLAGS_raft_data_segment_bytes) : 1U << 30;
+  if (max_segment_bytes)
+    segment_bytes = min(segment_bytes, max_segment_bytes);
+  auto log =
+      PartitionLog::Open(group_dir, segment_bytes,
+                         kind == Kind::kData && mode == "memory" ? PartitionLog::AckMode::kMemory
+                                                                 : PartitionLog::AckMode::kFlush);
   if (!log.ok())
     return log.status();
   VoteTarget target{

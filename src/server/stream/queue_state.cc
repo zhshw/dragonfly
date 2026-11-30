@@ -53,7 +53,16 @@ string QueueState::Initialization() const {
   return value;
 }
 
-absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw) {
+int64_t QueueState::ProtectedOffset() const {
+  // Assignments of sequence and offset both follow the append order.
+  return messages.empty() ? applied : messages.begin()->second.offset;
+}
+
+bool QueueState::Recovered() const {
+  return initialized && applied >= recovery_end;
+}
+
+absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw, size_t replay_bytes) {
   if (applied < log.StartOffset() || hw < applied)
     return absl::DataLossError("Invalid queue replay bounds");
   const int64_t end = min(hw, log.End().end_offset);
@@ -78,7 +87,14 @@ absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw) {
       }
     }
     applied = batch->end.end_offset;
+    if (applied == recovery_end && (trim_end != recovery_end || trim_cut != recovery_cut))
+      return absl::DataLossError("Queue snapshot recovery boundary did not match TrimPrefix");
+    if (batch->base_offset < recovery_end && applied > recovery_end)
+      return absl::DataLossError("Queue snapshot recovery boundary is not a batch boundary");
     log_bytes += bytes->size();
+    if (bytes->size() >= replay_bytes)
+      break;
+    replay_bytes -= bytes->size();
   }
   return absl::OkStatus();
 }
@@ -94,6 +110,7 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
     if (initialized || value != Initialization())
       return absl::FailedPreconditionError("Queue identity or policy differs from the log");
     initialized = true;
+    initialization_end = offset + 1;
     return absl::OkStatus();
   }
   if (!initialized)
@@ -110,6 +127,16 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
     case Record::kExpire:
       valid = FinishLease(type, &input);
       break;
+    case Record::kTrimPrefix: {
+      uint64_t cut;
+      valid = input.Number(&cut) && cut > uint64_t(trim_cut) && cut <= uint64_t(offset) &&
+              cut <= uint64_t(ProtectedOffset());
+      if (valid) {
+        trim_cut = cut;
+        trim_end = offset + 1;
+      }
+      break;
+    }
     case Record::kInit:
       break;
   }

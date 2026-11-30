@@ -54,6 +54,10 @@ class PartitionLog {
   std::optional<LogPosition> LatestSnapshot() const;
   std::optional<LogPosition> SnapshotAtOrBefore(int64_t end_offset) const;
 
+  // Find a whole-segment cut at or before the supplied committed boundary.
+  std::optional<LogPosition> ClosedSegmentCut(int64_t bound) const;
+  absl::StatusOr<uint64_t> StorageBytes() const;
+
   // Kafka RaftLog's Fetch validation returns the common prefix or a snapshot to download.
   FetchPosition ValidateOffsetAndEpoch(int64_t offset, int32_t epoch) const;
   LogPosition End() const;

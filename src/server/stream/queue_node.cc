@@ -20,6 +20,7 @@
 #include "server/cluster/raft/transport/raft_listener.h"
 #include "server/stream/listener.h"
 #include "server/stream/nats_session.h"
+#include "server/stream/queue_snapshot.h"
 #include "server/stream/queue_state.h"
 #include "util/accept_server.h"
 #include "util/fibers/pool.h"
@@ -38,6 +39,7 @@ constexpr auto kCommitTimeout = seconds(5);
 // record batch framing when those operations cannot be batched.
 constexpr uint64_t kControlBytesPerMessage = kMaxAttempts * 2 * 160;
 constexpr uint64_t kLogHeadroom = 64 << 10;
+constexpr size_t kSnapshotReplayBytes = 1 << 20;
 constexpr uint32_t kDeliveryFields = 8 + 16 + 4 + 8 + 4;
 constexpr uint32_t kNatsDeliveryFields = 3 * sizeof(uint64_t);
 using TimePoint = steady_clock::time_point;
@@ -92,8 +94,8 @@ struct Take {
 
 class Queue {
  public:
-  Queue(QueuePolicy policy, raft::VoterConnections addresses)
-      : state_(policy), addresses_(std::move(addresses)) {
+  Queue(QueuePolicy policy, string cluster_id, raft::VoterConnections addresses)
+      : state_(policy), cluster_id_(std::move(cluster_id)), addresses_(std::move(addresses)) {
   }
 
   void Attach(RaftGroup* group) {
@@ -103,7 +105,18 @@ class Queue {
   }
 
   absl::Status Apply(const raft::PartitionLog& log, int64_t hw) {
+    if (state_.applied < log.StartOffset()) {
+      auto status = LoadCut(log, &state_);
+      if (!status.ok())
+        return status;
+      disk_usage_.reset();
+      historical_replay_.reset();
+    }
     return state_.Apply(log, hw);
+  }
+
+  absl::Status ValidateSnapshot(const raft::SnapshotWriter& writer) const {
+    return ValidateQueueSnapshot(writer, state_.policy, cluster_id_);
   }
 
   bool Submit(Request request, shared_ptr<const atomic_bool> closed, Listener::Reply reply) {
@@ -124,7 +137,7 @@ class Queue {
 
  private:
   optional<TimePoint> Drive(RaftGroup::State raft_state, bool unavailable);
-  string Info(RaftGroup::State raft_state, bool ready) const;
+  string Info(RaftGroup::State raft_state, bool ready);
   string Redirect(RaftGroup::State raft_state) const;
   void PutLeader(RaftGroup::State state, string* reply) const;
   void Propose(RaftGroup::State state, string value, Listener::Reply reply = {},
@@ -134,14 +147,95 @@ class Queue {
   void StartTake(RaftGroup::State state, ClientRequest client);
   void ContinueTake(RaftGroup::State state, bool leader);
   void Expire(RaftGroup::State state, uint64_t now_ms);
+  absl::Status LoadCut(const raft::PartitionLog& log, QueueState* state) const;
+  absl::StatusOr<bool> Compact(RaftGroup::State state, int64_t hw);
+  absl::StatusOr<uint64_t> StorageBytes(const raft::PartitionLog& log);
 
   QueueState state_;
+  const string cluster_id_;
   raft::VoterConnections addresses_;
   RaftGroup* group_ = nullptr;
   list<ClientRequest> waiting_;
   optional<Proposal> pending_;
   optional<Take> take_;
+  struct DiskUsage {
+    uint64_t measured;
+    uint64_t applied_bytes;
+    uint64_t generation;
+  };
+  optional<DiskUsage> disk_usage_;
+  struct HistoricalReplay {
+    QueueState image;
+    int64_t cut;
+    uint64_t generation;
+  };
+  optional<HistoricalReplay> historical_replay_;
+  optional<TimePoint> compact_retry_;
 };
+
+absl::Status Queue::LoadCut(const raft::PartitionLog& log, QueueState* state) const {
+  auto cut = log.SnapshotAtOrBefore(log.StartOffset());
+  if (!cut || cut->end_offset != log.StartOffset())
+    return absl::DataLossError("Missing queue snapshot at retained start");
+  auto image = ReadQueueSnapshot(log, *cut, state->policy, cluster_id_);
+  if (!image.ok())
+    return image.status();
+  *state = *std::move(image);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<bool> Queue::Compact(RaftGroup::State state, int64_t hw) {
+  auto& log = state.log;
+  auto cut = log.SnapshotAtOrBefore(state_.trim_cut);
+  if (!cut || cut->end_offset != state_.trim_cut) {
+    if (!historical_replay_ || historical_replay_->cut != state_.trim_cut ||
+        historical_replay_->generation != log.content_generation()) {
+      QueueState image(state_.policy);
+      if (log.StartOffset() != 0) {
+        if (auto s = LoadCut(log, &image); !s.ok())
+          return s;
+      }
+      historical_replay_ =
+          HistoricalReplay{std::move(image), state_.trim_cut, log.content_generation()};
+    }
+    auto& image = historical_replay_->image;
+    if (auto s = image.Apply(log, state_.trim_cut, kSnapshotReplayBytes); !s.ok())
+      return s;
+    if (image.applied < state_.trim_cut)
+      return false;
+    if (auto s = WriteQueueSnapshot(image, state_.trim_end, hw, cluster_id_,
+                                    state.replication.membership(), &log);
+        !s.ok())
+      return s;
+    cut = log.SnapshotAtOrBefore(state_.trim_cut);
+  } else {
+    // Resume if the process died after the snapshot was published, before truncating.
+    auto image = ReadQueueSnapshot(log, *cut, state_.policy, cluster_id_);
+    if (!image.ok())
+      return image.status();
+    if (image->recovery_end != state_.trim_end)
+      return absl::DataLossError("Frozen queue snapshot has a different TrimPrefix boundary");
+  }
+  if (!cut || cut->end_offset != state_.trim_cut)
+    return absl::DataLossError("Missing expected queue snapshot after publishing");
+  historical_replay_.reset();
+  disk_usage_.reset();
+  if (auto s = log.DeleteBeforeSnapshot(*cut, hw); !s.ok())
+    return s;
+  return true;
+}
+
+absl::StatusOr<uint64_t> Queue::StorageBytes(const raft::PartitionLog& log) {
+  // Admission is serialized at a fully applied end. Reuse the disk measurement until
+  // truncation or snapshot installation changes the files independently of replay.
+  if (!disk_usage_ || disk_usage_->generation != log.content_generation()) {
+    auto measured = log.StorageBytes();
+    if (!measured.ok())
+      return measured.status();
+    disk_usage_ = DiskUsage{*measured, state_.log_bytes, log.content_generation()};
+  }
+  return disk_usage_->measured + (state_.log_bytes - disk_usage_->applied_bytes);
+}
 
 void Queue::PutLeader(RaftGroup::State state, string* reply) const {
   auto id = state.election.state().election.leader_id;
@@ -150,7 +244,7 @@ void Queue::PutLeader(RaftGroup::State state, string* reply) const {
   Put<uint16_t>(address == addresses_.end() ? 0 : address->second.port, reply);
 }
 
-string Queue::Info(RaftGroup::State state, bool ready) const {
+string Queue::Info(RaftGroup::State state, bool ready) {
   auto reply = StatusPayload(Code::kOk);
   const auto& election = state.election.state();
   PutId(state_.policy.resource.queue, &reply);
@@ -165,9 +259,14 @@ string Queue::Info(RaftGroup::State state, bool ready) const {
   Put(kMaxMessage, &reply);
   Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
   Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
-  Put<uint64_t>(state_.ready.size(), &reply);
-  Put<uint64_t>(state_.leased.size(), &reply);
-  Put(state_.log_bytes, &reply);
+  Put<uint64_t>(state_.Recovered() ? state_.ready.size() : 0, &reply);
+  Put<uint64_t>(state_.Recovered() ? state_.leased.size() : 0, &reply);
+  auto bytes = ready && !state.log.IoPending() && state.log.End().end_offset == state_.applied
+                   ? StorageBytes(state.log)
+                   : state.log.StorageBytes();
+  if (!bytes.ok())
+    return ErrorPayload(Code::kUnavailable, "Queue storage usage unavailable");
+  Put(*bytes, &reply);
   return reply;
 }
 
@@ -217,7 +316,13 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
     return;
   }
   uint64_t reserved = (state_.messages.size() + request.count) * kControlBytesPerMessage;
-  if (state_.log_bytes + *bytes + reserved + kLogHeadroom > state_.policy.max_log_bytes) {
+  auto used = StorageBytes(raft_state.log);
+  if (!used.ok()) {
+    reply(ErrorPayload(Code::kUnavailable, "Queue storage usage unavailable"));
+    return;
+  }
+  const auto budget = state_.policy.max_log_bytes;
+  if (*used > budget || *bytes + reserved + kLogHeadroom > budget - *used) {
     reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
     return;
   }
@@ -377,14 +482,35 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   const auto wall = WallMs();
   const auto& election = raft_state.election.state();
   const auto hw = raft_state.replication.HighWatermark();
-  const bool leader = !unavailable && election.role == raft::QuorumRole::kLeader;
+  bool leader = !unavailable && election.role == raft::QuorumRole::kLeader;
   const bool applied = hw && *hw == state_.applied;
-  const bool ready = leader && applied && state_.initialized;
   optional<TimePoint> next;
   auto wake_at = [&](TimePoint deadline) {
     if (!next || deadline < *next)
       next = deadline;
   };
+
+  if (!unavailable && applied && state_.Recovered() && !take_ && !raft_state.log.IoPending() &&
+      state_.trim_cut > raft_state.log.StartOffset()) {
+    if (!compact_retry_ || now >= *compact_retry_) {
+      auto compacted = Compact(raft_state, *hw);
+      if (absl::IsResourceExhausted(compacted.status()) && raft_state.log.io_failure().ok()) {
+        compact_retry_ = now + seconds(1);
+      } else if (!compacted.ok()) {
+        LOG(ERROR) << "Stream queue compaction: " << compacted.status();
+        raft_state.replication.DurableFailure(compacted.status()).IgnoreError();
+        unavailable = true;
+        leader = false;
+      } else if (*compacted) {
+        compact_retry_.reset();
+      } else {
+        compact_retry_ = now + milliseconds(1);
+      }
+    }
+    if (compact_retry_)
+      wake_at(*compact_retry_);
+  }
+  const bool ready = leader && applied && state_.Recovered();
 
   if (pending_) {
     if (!leader || pending_->term != election.election.epoch || pending_->deadline <= now) {
@@ -404,8 +530,8 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     }
   }
   auto can_append = [&] {
-    return leader && applied && !pending_ && !raft_state.log.IoPending() &&
-           raft_state.log.End().end_offset == *hw;
+    return leader && applied && state_.applied >= state_.recovery_end && !pending_ &&
+           !raft_state.log.IoPending() && raft_state.log.End().end_offset == *hw;
   };
   if (take_ && (!leader || can_append()))
     ContinueTake(raft_state, leader);
@@ -415,6 +541,14 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       Propose(raft_state, state_.Initialization());
     else if (!state_.expirations.empty() && state_.expirations.begin()->first <= wall)
       Expire(raft_state, wall);
+    else if (state_.trim_cut <= raft_state.log.StartOffset()) {
+      auto cut = raft_state.log.ClosedSegmentCut(state_.ProtectedOffset());
+      if (cut && cut->end_offset >= state_.initialization_end) {
+        auto trim = RecordValue(Record::kTrimPrefix);
+        Put<uint64_t>(cut->end_offset, &trim);
+        Propose(raft_state, std::move(trim));
+      }
+    }
   }
   for (auto it = waiting_.begin(); it != waiting_.end();) {
     auto& client = *it;
@@ -534,7 +668,7 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
                             options.lease_ms,
                             options.max_inflight,
                             options.max_log_bytes};
-  Queue queue(policy, std::move(*addresses));
+  Queue queue(policy, options.cluster_id, std::move(*addresses));
   auto submit = [&](auto request, auto closed, auto reply) {
     return queue.Submit(std::move(request), std::move(closed), std::move(reply));
   };
@@ -543,9 +677,11 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
   if (nats_address)
     nats.emplace(std::move(options.credential), submit,
                  NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight});
-  auto opened =
-      RaftGroup::Open(options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters,
-                      false, [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); });
+  auto opened = RaftGroup::Open(
+      options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters, false,
+      [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); },
+      [&](const auto& writer) { return queue.ValidateSnapshot(writer); },
+      min<uint64_t>(policy.max_log_bytes / 4, SIZE_MAX));
   if (!opened.ok())
     return opened.status();
 
