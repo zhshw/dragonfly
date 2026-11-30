@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <string>
 
+#include "server/stream/queue_state.h"
+
 namespace util {
 class AcceptServer;
 class ProactorPool;
@@ -32,6 +34,7 @@ struct QueueOptions {
   uint64_t max_log_bytes;
   std::string credential;
   std::string nats_listen;
+  ReceiptPolicy receipts;
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);

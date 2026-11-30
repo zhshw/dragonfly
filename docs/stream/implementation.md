@@ -35,6 +35,8 @@ GOWORK=off go test -v -count=1 ./...
 
 `-run TestNATSLogReclamation` 用小段和小配额触发真实回收。Go 测试用 `cc` 构建一个仅加载到测试进程的故障辅助库，在发布日志起点前、起点落盘后，以及落后副本重置到快照但尚未拉取尾部日志时停止进程。重启后验证 ACK 回执、同 ID 去重、可用容量和剩余任务正文。 [回收进程用例](../../tests/integration/stream/retention_test.go)
 
+`-run TestNATSReceiptWindows` 验证回执表满时的写入背压、旧任期未提交淘汰时的切主、重启和快照容量。三个副本升级后，首次启用时一起设置入队窗口 `--stream_enqueue_receipt_ms`、ACK 窗口 `--stream_ack_receipt_ms`、入队回执上限 `--stream_max_enqueue_receipts` 和 ACK 回执及活跃任务的合计上限 `--stream_max_ack_receipts`。这四项缺省为 `0`，初次启用时均须设置正值。已提交的策略随日志和快照恢复。 [Go 回执用例](../../tests/integration/stream/receipts_test.go)
+
 队列进程可用 `--stream_nats_listen=127.0.0.1:<port>` 启用独立兼容端口，凭据为用户 `stream` 和 `--requirepass`。当前支持预置的 `WORK`、`WORKERS` 和 `work.tasks`，通过 `nats.Bind` 绑定并调用 `PublishMsg`、`Fetch`、`AckSync`。用例通过原生 `INFO` 找到新 leader，再建立 NATS 连接。过期 token 的 `AckSync` 返回 `nats.ErrNoResponders`。 [NATS 会话](../../src/server/stream/nats_session.cc)
 
 | 场景 | 判据 |

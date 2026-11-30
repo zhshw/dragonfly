@@ -15,6 +15,7 @@ using namespace std;
 namespace raft = cluster::raft;
 
 constexpr string_view kMagic = "DFQS\x01";
+constexpr string_view kReceiptMagic = "DFQS\x02";
 constexpr size_t kChunk = 256 << 10;
 
 template <size_t N> string_view AsBytes(const array<uint8_t, N>& value) {
@@ -22,7 +23,7 @@ template <size_t N> string_view AsBytes(const array<uint8_t, N>& value) {
 }
 
 string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id) {
-  string bytes(kMagic);
+  string bytes(image.receipt_policy ? kReceiptMagic : kMagic);
   PutString(cluster_id, &bytes);
   PutBlob(image.Initialization(), &bytes);
   Put<uint64_t>(image.applied, &bytes);
@@ -31,6 +32,10 @@ string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id
   Put<uint64_t>(image.trim_end, &bytes);
   Put(image.next_sequence, &bytes);
   Put(image.next_delivery, &bytes);
+  if (image.receipt_policy) {
+    image.receipt_policy->Encode(&bytes);
+    Put(image.receipt_time, &bytes);
+  }
   Put<uint64_t>(image.messages.size(), &bytes);
   for (const auto& [sequence, message] : image.messages) {
     Put(sequence, &bytes);
@@ -52,10 +57,15 @@ string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id
     Put(receipt.first, &bytes);
     Put(receipt.count, &bytes);
     bytes.append(AsBytes(receipt.digest));
+    if (image.receipt_policy)
+      Put(receipt.recorded_at, &bytes);
   }
   Put<uint64_t>(image.acknowledged.size(), &bytes);
-  for (const auto& token : image.acknowledged)
+  for (const auto& [token, recorded_at] : image.acknowledged) {
     PutId(token, &bytes);
+    if (image.receipt_policy)
+      Put(recorded_at, &bytes);
+  }
   bytes.append(AsBytes(Digest(bytes)));
   return bytes;
 }
@@ -114,6 +124,8 @@ bool ReadTables(Reader* reader, QueueState* state) {
     string_view digest;
     if (!reader->Identifier(&id) || !reader->Number(&receipt.first) ||
         !reader->Number(&receipt.count) || !reader->Bytes(receipt.digest.size(), &digest) ||
+        (state->receipt_policy &&
+         (!reader->Number(&receipt.recorded_at) || receipt.recorded_at > state->receipt_time)) ||
         receipt.first == 0 || receipt.first >= state->next_sequence || receipt.count == 0 ||
         receipt.count > kMaxBatch || receipt.count > state->next_sequence - receipt.first)
       return false;
@@ -125,8 +137,11 @@ bool ReadTables(Reader* reader, QueueState* state) {
     return false;
   for (uint64_t i = 0; i < count; ++i) {
     Id token;
+    uint64_t recorded_at = 0;
     if (!reader->Identifier(&token) || state->leased.contains(token) ||
-        !state->acknowledged.insert(token).second)
+        (state->receipt_policy &&
+         (!reader->Number(&recorded_at) || recorded_at > state->receipt_time)) ||
+        !state->acknowledged.emplace(token, recorded_at).second)
       return false;
   }
   return reader->remaining().empty();
@@ -134,7 +149,8 @@ bool ReadTables(Reader* reader, QueueState* state) {
 
 absl::StatusOr<QueueState> Decode(string_view bytes, raft::LogPosition cut, QueuePolicy policy,
                                   string_view cluster_id) {
-  if (!bytes.starts_with(kMagic) || bytes.size() <= kMagic.size() + 32)
+  const bool windowed = bytes.starts_with(kReceiptMagic);
+  if ((!windowed && !bytes.starts_with(kMagic)) || bytes.size() <= kMagic.size() + 32)
     return absl::DataLossError("Invalid queue snapshot version");
   auto digest = bytes.substr(bytes.size() - 32);
   bytes.remove_suffix(digest.size());
@@ -161,9 +177,18 @@ absl::StatusOr<QueueState> Decode(string_view bytes, raft::LogPosition cut, Queu
   state.trim_cut = trim;
   state.trim_end = trim_end;
   state.initialized = true;
+  if (windowed) {
+    ReceiptPolicy receipts;
+    if (!ReceiptPolicy::Decode(&reader, &receipts) || !receipts.FitsBudget(policy.max_log_bytes) ||
+        !reader.Number(&state.receipt_time)) {
+      return absl::DataLossError("Invalid queue receipt policy or clock in snapshot");
+    }
+    state.receipt_policy = receipts;
+  }
   if (!ReadMessages(&reader, &state) || !ReadTables(&reader, &state) ||
       state.ProtectedOffset() < state.trim_cut)
     return absl::DataLossError("Invalid queue snapshot state");
+  state.RebuildReceiptIndex();
   return state;
 }
 

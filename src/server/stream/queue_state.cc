@@ -17,6 +17,41 @@ namespace {
 constexpr uint8_t kRecordVersion = 1;
 }
 
+bool ReceiptPolicy::Valid() const {
+  return enqueue_ms && ack_ms && max_enqueue && max_ack;
+}
+
+bool ReceiptPolicy::FitsBudget(uint64_t disk_bytes) const {
+  return Valid() && 2 * SnapshotBudget() + kLogHeadroom < disk_bytes;
+}
+
+uint64_t ReceiptPolicy::SnapshotBudget() const {
+  // Covers one encoded ID and its receipt or a reserved message and lease, plus framing.
+  return (uint64_t(max_enqueue) + max_ack) * 72 + 4096;
+}
+
+void ReceiptPolicy::Encode(string* output) const {
+  Put(enqueue_ms, output);
+  Put(ack_ms, output);
+  Put(max_enqueue, output);
+  Put(max_ack, output);
+}
+
+bool ReceiptPolicy::Decode(Reader* input, ReceiptPolicy* policy) {
+  return input->Number(&policy->enqueue_ms) && input->Number(&policy->ack_ms) &&
+         input->Number(&policy->max_enqueue) && input->Number(&policy->max_ack) && policy->Valid();
+}
+
+uint64_t ReceiptClock::Observe(int32_t epoch, uint64_t committed, TimePoint now) {
+  if (epoch != epoch_) {
+    epoch_ = epoch;
+    base_ = committed;
+    start_ = now;
+  }
+  auto elapsed = chrono::duration_cast<chrono::milliseconds>(now - start_).count();
+  return max(committed, base_ + min<uint64_t>(max<int64_t>(0, elapsed), UINT64_MAX - base_));
+}
+
 string RecordValue(Record type) {
   string value;
   Put(kRecordVersion, &value);
@@ -60,6 +95,48 @@ int64_t QueueState::ProtectedOffset() const {
 
 bool QueueState::Recovered() const {
   return initialized && applied >= recovery_end;
+}
+
+bool QueueState::CanReserveReceipts(uint16_t count) const {
+  return !receipt_policy ||
+         (enqueues.size() < receipt_policy->max_enqueue &&
+          acknowledged.size() + messages.size() + count <= receipt_policy->max_ack);
+}
+
+optional<uint64_t> QueueState::NextReceiptExpiry() const {
+  if (!receipt_policy)
+    return nullopt;
+  auto deadline = [](const auto& times, uint32_t window) -> optional<uint64_t> {
+    if (times.empty())
+      return nullopt;
+    const uint64_t start = times.begin()->first;
+    return start + min<uint64_t>(window, UINT64_MAX - start);
+  };
+  auto enqueue = deadline(enqueue_times_, receipt_policy->enqueue_ms);
+  auto ack = deadline(ack_times_, receipt_policy->ack_ms);
+  return enqueue && ack ? min(*enqueue, *ack) : (enqueue ? enqueue : ack);
+}
+
+void QueueState::RebuildReceiptIndex() {
+  enqueue_times_.clear();
+  ack_times_.clear();
+  if (receipt_policy) {
+    for (const auto& [id, receipt] : enqueues)
+      enqueue_times_.emplace(receipt.recorded_at, id);
+    for (const auto& [token, recorded_at] : acknowledged)
+      ack_times_.emplace(recorded_at, token);
+  }
+}
+
+void QueueState::PruneReceipts() {
+  auto prune = [this](auto& times, auto& receipts, uint32_t window) {
+    while (!times.empty() && receipt_time - times.begin()->first >= window) {
+      receipts.erase(times.begin()->second);
+      times.erase(times.begin());
+    }
+  };
+  prune(enqueue_times_, enqueues, receipt_policy->enqueue_ms);
+  prune(ack_times_, acknowledged, receipt_policy->ack_ms);
 }
 
 absl::Status QueueState::Apply(const raft::PartitionLog& log, int64_t hw, size_t replay_bytes) {
@@ -115,6 +192,18 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
   }
   if (!initialized)
     return absl::DataLossError("Queue data without initialization");
+  if (receipt_policy && (type == Record::kEnqueue || type == Record::kAck)) {
+    if (value.size() < 2 + sizeof(uint64_t))
+      return absl::DataLossError("Missing queue receipt time");
+    Reader clock(value.substr(value.size() - sizeof(uint64_t)));
+    uint64_t time;
+    if (!clock.Number(&time) || time < receipt_time)
+      return absl::DataLossError("Regressing queue receipt time");
+    receipt_time = time;
+    // Hash the original operation, excluding the replicated clock suffix.
+    value.remove_suffix(sizeof(uint64_t));
+    input = Reader(value.substr(2));
+  }
   bool valid = false;
   switch (type) {
     case Record::kEnqueue:
@@ -137,6 +226,25 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
       }
       break;
     }
+    case Record::kReceiptPolicy: {
+      ReceiptPolicy configured;
+      valid = !receipt_policy && ReceiptPolicy::Decode(&input, &configured) &&
+              configured.FitsBudget(policy.max_log_bytes);
+      if (valid) {
+        receipt_policy = configured;
+        RebuildReceiptIndex();
+      }
+      break;
+    }
+    case Record::kPruneReceipts: {
+      uint64_t time;
+      valid = receipt_policy && input.Number(&time) && time >= receipt_time;
+      if (valid) {
+        receipt_time = time;
+        PruneReceipts();
+      }
+      break;
+    }
     case Record::kInit:
       break;
   }
@@ -149,10 +257,13 @@ bool QueueState::ApplyEnqueue(string_view value, int64_t offset, uint64_t enqueu
   Id id;
   uint16_t count;
   if (!input->Identifier(&id) || !input->Number(&count) || count == 0 || count > kMaxBatch ||
-      count > numeric_limits<uint64_t>::max() - next_sequence || enqueues.contains(id)) {
+      count > numeric_limits<uint64_t>::max() - next_sequence || enqueues.contains(id) ||
+      !CanReserveReceipts(count)) {
     return false;
   }
-  enqueues.emplace(id, Receipt{next_sequence, count, Digest(value)});
+  enqueues.emplace(id, Receipt{next_sequence, count, Digest(value), receipt_time});
+  if (receipt_policy)
+    enqueue_times_.emplace(receipt_time, id);
   for (uint16_t i = 0; i < count; ++i) {
     string_view body;
     if (!input->Blob(&body) || body.size() > kMaxMessage)
@@ -208,8 +319,11 @@ bool QueueState::FinishLease(Record type, Reader* input) {
       return false;
     expirations.erase({message.expires_at, token});
     leased.erase(lease);
-    if (type == Record::kAck)
-      acknowledged.insert(token);
+    if (type == Record::kAck) {
+      acknowledged.emplace(token, receipt_time);
+      if (receipt_policy)
+        ack_times_.emplace(receipt_time, token);
+    }
     if (type == Record::kAck || message.attempt >= kMaxAttempts) {
       messages.erase(sequence);
     } else {

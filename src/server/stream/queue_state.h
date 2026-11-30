@@ -6,6 +6,7 @@
 
 #include <absl/status/status.h>
 
+#include <chrono>
 #include <map>
 #include <set>
 
@@ -18,6 +19,7 @@ class PartitionLog;
 namespace dfly::stream {
 
 inline constexpr uint32_t kMaxAttempts = 5;
+inline constexpr uint64_t kLogHeadroom = 64 << 10;
 
 struct QueuePolicy {
   Resource resource;
@@ -26,7 +28,41 @@ struct QueuePolicy {
   uint64_t max_log_bytes;
 };
 
-enum class Record : uint8_t { kInit = 1, kEnqueue, kLease, kAck, kExpire, kTrimPrefix };
+enum class Record : uint8_t {
+  kInit = 1,
+  kEnqueue,
+  kLease,
+  kAck,
+  kExpire,
+  kTrimPrefix,
+  kReceiptPolicy,
+  kPruneReceipts
+};
+
+struct ReceiptPolicy {
+  uint32_t enqueue_ms = 0;
+  uint32_t ack_ms = 0;
+  uint32_t max_enqueue = 0;
+  uint32_t max_ack = 0;
+
+  bool Valid() const;
+  bool FitsBudget(uint64_t disk_bytes) const;
+  uint64_t SnapshotBudget() const;
+  void Encode(std::string* output) const;
+  static bool Decode(Reader* input, ReceiptPolicy* policy);
+  bool operator==(const ReceiptPolicy&) const = default;
+};
+
+class ReceiptClock {
+ public:
+  using TimePoint = std::chrono::steady_clock::time_point;
+  uint64_t Observe(int32_t epoch, uint64_t committed, TimePoint now);
+
+ private:
+  int32_t epoch_ = -1;
+  uint64_t base_ = 0;
+  TimePoint start_;
+};
 
 struct Message {
   int64_t offset;
@@ -41,6 +77,7 @@ struct Receipt {
   uint64_t first;
   uint16_t count;
   std::array<uint8_t, 32> digest;
+  uint64_t recorded_at = 0;
 };
 
 std::string RecordValue(Record type);
@@ -58,6 +95,9 @@ class QueueState {
                      size_t replay_bytes = SIZE_MAX);
   int64_t ProtectedOffset() const;
   bool Recovered() const;
+  bool CanReserveReceipts(uint16_t messages) const;
+  std::optional<uint64_t> NextReceiptExpiry() const;
+  void RebuildReceiptIndex();
 
   QueuePolicy policy;
   bool initialized = false;
@@ -75,7 +115,9 @@ class QueueState {
   std::map<Id, uint64_t> leased;
   std::set<std::pair<uint64_t, Id>> expirations;
   std::map<Id, Receipt> enqueues;
-  std::set<Id> acknowledged;
+  std::map<Id, uint64_t> acknowledged;
+  std::optional<ReceiptPolicy> receipt_policy;
+  uint64_t receipt_time = 0;
 
  private:
   absl::Status ApplyRecord(std::string_view value, int64_t offset, uint64_t enqueued_ms,
@@ -84,6 +126,10 @@ class QueueState {
                     Reader* reader);
   bool ApplyLease(Reader* reader);
   bool FinishLease(Record type, Reader* reader);
+  void PruneReceipts();
+
+  std::set<std::pair<uint64_t, Id>> enqueue_times_;
+  std::set<std::pair<uint64_t, Id>> ack_times_;
 };
 
 }  // namespace dfly::stream

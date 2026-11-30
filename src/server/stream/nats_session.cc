@@ -370,7 +370,7 @@ string NatsSession::Complete(const Reply& request, string_view result) {
   }
   switch (static_cast<Code>(code)) {
     case Code::kQueueFull:
-      return Deliver(request.inbox, ApiError(503, 10047, "queue log budget reached"));
+      return Deliver(request.inbox, ApiError(503, 10047, "queue admission budget reached"));
     case Code::kIdempotencyConflict:
       return Deliver(request.inbox, ApiError(409, 10071, "message ID reused"));
     default:

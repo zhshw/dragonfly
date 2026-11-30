@@ -106,6 +106,11 @@ ABSL_FLAG(uint32_t, stream_partition, 0, "Static Stream partition ID.");
 ABSL_FLAG(uint32_t, stream_lease_ms, 30000, "Stream delivery lease in milliseconds.");
 ABSL_FLAG(uint32_t, stream_max_inflight, 1024, "Maximum outstanding delivery leases.");
 ABSL_FLAG(uint64_t, stream_max_log_bytes, 256 << 20, "Stream log admission budget in bytes.");
+ABSL_FLAG(uint32_t, stream_enqueue_receipt_ms, 0, "Retention time for Stream enqueue receipts.");
+ABSL_FLAG(uint32_t, stream_ack_receipt_ms, 0, "Retention time for Stream ACK receipts.");
+ABSL_FLAG(uint32_t, stream_max_enqueue_receipts, 0, "Maximum retained Stream enqueue receipts.");
+ABSL_FLAG(uint32_t, stream_max_ack_receipts, 0,
+          "Stream ACK receipts and live message reservations.");
 #endif
 ABSL_DECLARE_FLAG(int32_t, port);
 ABSL_DECLARE_FLAG(uint32_t, memcached_port);
@@ -384,12 +389,22 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
       exit(1);
 #endif
     auto status = stream::RunQueue(
-        {dir.empty() ? "." : dir, GetFlag(FLAGS_raft_cluster_id), GetFlag(FLAGS_raft_node_id),
-         GetFlag(FLAGS_raft_listen), GetFlag(FLAGS_raft_quorum_voters),
-         GetFlag(FLAGS_stream_listen), GetFlag(FLAGS_stream_voters), GetFlag(FLAGS_stream_queue_id),
-         GetFlag(FLAGS_stream_partition), GetFlag(FLAGS_stream_lease_ms),
-         GetFlag(FLAGS_stream_max_inflight), GetFlag(FLAGS_stream_max_log_bytes), GetPassword(),
-         GetFlag(FLAGS_stream_nats_listen)},
+        {dir.empty() ? "." : dir,
+         GetFlag(FLAGS_raft_cluster_id),
+         GetFlag(FLAGS_raft_node_id),
+         GetFlag(FLAGS_raft_listen),
+         GetFlag(FLAGS_raft_quorum_voters),
+         GetFlag(FLAGS_stream_listen),
+         GetFlag(FLAGS_stream_voters),
+         GetFlag(FLAGS_stream_queue_id),
+         GetFlag(FLAGS_stream_partition),
+         GetFlag(FLAGS_stream_lease_ms),
+         GetFlag(FLAGS_stream_max_inflight),
+         GetFlag(FLAGS_stream_max_log_bytes),
+         GetPassword(),
+         GetFlag(FLAGS_stream_nats_listen),
+         {GetFlag(FLAGS_stream_enqueue_receipt_ms), GetFlag(FLAGS_stream_ack_receipt_ms),
+          GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)}},
         pool, acceptor);
     if (!status.ok()) {
       LOG(ERROR) << status;

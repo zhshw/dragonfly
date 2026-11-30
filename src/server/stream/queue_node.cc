@@ -38,7 +38,6 @@ constexpr auto kCommitTimeout = seconds(5);
 // Reserve enough for one Lease and one terminal operation per remaining attempt, including
 // record batch framing when those operations cannot be batched.
 constexpr uint64_t kControlBytesPerMessage = kMaxAttempts * 2 * 160;
-constexpr uint64_t kLogHeadroom = 64 << 10;
 constexpr size_t kSnapshotReplayBytes = 1 << 20;
 constexpr uint32_t kDeliveryFields = 8 + 16 + 4 + 8 + 4;
 constexpr uint32_t kNatsDeliveryFields = 3 * sizeof(uint64_t);
@@ -94,8 +93,12 @@ struct Take {
 
 class Queue {
  public:
-  Queue(QueuePolicy policy, string cluster_id, raft::VoterConnections addresses)
-      : state_(policy), cluster_id_(std::move(cluster_id)), addresses_(std::move(addresses)) {
+  Queue(QueuePolicy policy, ReceiptPolicy receipts, string cluster_id,
+        raft::VoterConnections addresses)
+      : state_(policy),
+        configured_receipts_(receipts),
+        cluster_id_(std::move(cluster_id)),
+        addresses_(std::move(addresses)) {
   }
 
   void Attach(RaftGroup* group) {
@@ -142,8 +145,10 @@ class Queue {
   void PutLeader(RaftGroup::State state, string* reply) const;
   void Propose(RaftGroup::State state, string value, Listener::Reply reply = {},
                string success = {}, uint64_t lease_until = 0);
-  void Enqueue(RaftGroup::State state, const Request& request, Listener::Reply reply);
-  void Ack(RaftGroup::State state, const Request& request, Listener::Reply reply);
+  void Enqueue(RaftGroup::State state, const Request& request, uint64_t receipt_now,
+               Listener::Reply reply);
+  void Ack(RaftGroup::State state, const Request& request, uint64_t receipt_now,
+           Listener::Reply reply);
   void StartTake(RaftGroup::State state, ClientRequest client);
   void ContinueTake(RaftGroup::State state, bool leader);
   void Expire(RaftGroup::State state, uint64_t now_ms);
@@ -152,6 +157,8 @@ class Queue {
   absl::StatusOr<uint64_t> StorageBytes(const raft::PartitionLog& log);
 
   QueueState state_;
+  const ReceiptPolicy configured_receipts_;
+  ReceiptClock receipt_clock_;
   const string cluster_id_;
   raft::VoterConnections addresses_;
   RaftGroup* group_ = nullptr;
@@ -300,7 +307,8 @@ void Queue::Propose(RaftGroup::State state, string value, Listener::Reply reply,
                             std::move(reply), std::move(success), lease_until});
 }
 
-void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listener::Reply reply) {
+void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, uint64_t receipt_now,
+                    Listener::Reply reply) {
   auto value = EncodeEnqueue(request);
   auto existing = state_.enqueues.find(request.request_id);
   if (existing != state_.enqueues.end()) {
@@ -310,6 +318,12 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
               : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
     return;
   }
+  if (!state_.CanReserveReceipts(request.count)) {
+    reply(ErrorPayload(Code::kQueueFull, "Queue receipt budget reached"));
+    return;
+  }
+  if (state_.receipt_policy)
+    Put(receipt_now, &value);
   auto bytes = raft::SingleRecordBatchSize(value.size());
   if (!bytes.ok() || *bytes > kMaxFrame) {
     reply(ErrorPayload(Code::kBadRequest, "Queue batch exceeds the replication limit"));
@@ -322,7 +336,8 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
     return;
   }
   const auto budget = state_.policy.max_log_bytes;
-  if (*used > budget || *bytes + reserved + kLogHeadroom > budget - *used) {
+  uint64_t scratch = state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0;
+  if (*used > budget || *bytes + reserved + kLogHeadroom + scratch > budget - *used) {
     reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
     return;
   }
@@ -331,7 +346,8 @@ void Queue::Enqueue(RaftGroup::State raft_state, const Request& request, Listene
                     request.nats_metadata ? optional{false} : nullopt));
 }
 
-void Queue::Ack(RaftGroup::State raft_state, const Request& request, Listener::Reply reply) {
+void Queue::Ack(RaftGroup::State raft_state, const Request& request, uint64_t receipt_now,
+                Listener::Reply reply) {
   string response = StatusPayload(Code::kOk);
   Put(request.count, &response);
   set<Id> active;
@@ -352,6 +368,8 @@ void Queue::Ack(RaftGroup::State raft_state, const Request& request, Listener::R
   Put<uint16_t>(active.size(), &value);
   for (const auto& token : active)
     PutId(token, &value);
+  if (state_.receipt_policy)
+    Put(receipt_now, &value);
   Propose(raft_state, std::move(value), std::move(reply), std::move(response));
 }
 
@@ -510,7 +528,13 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     if (compact_retry_)
       wake_at(*compact_retry_);
   }
-  const bool ready = leader && applied && state_.Recovered();
+  const bool activate_receipts = configured_receipts_.Valid() && !state_.receipt_policy;
+  const bool ready = leader && applied && state_.Recovered() && !activate_receipts;
+  const uint64_t receipt_now =
+      ready && state_.receipt_policy
+          ? receipt_clock_.Observe(election.election.epoch, state_.receipt_time, now)
+          : state_.receipt_time;
+  const auto receipt_expiry = state_.NextReceiptExpiry();
 
   if (pending_) {
     if (!leader || pending_->term != election.election.epoch || pending_->deadline <= now) {
@@ -537,11 +561,19 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     ContinueTake(raft_state, leader);
 
   if (can_append() && !take_) {
-    if (!state_.initialized)
+    if (!state_.initialized) {
       Propose(raft_state, state_.Initialization());
-    else if (!state_.expirations.empty() && state_.expirations.begin()->first <= wall)
+    } else if (activate_receipts) {
+      auto policy = RecordValue(Record::kReceiptPolicy);
+      configured_receipts_.Encode(&policy);
+      Propose(raft_state, std::move(policy));
+    } else if (!state_.expirations.empty() && state_.expirations.begin()->first <= wall) {
       Expire(raft_state, wall);
-    else if (state_.trim_cut <= raft_state.log.StartOffset()) {
+    } else if (receipt_expiry && *receipt_expiry <= receipt_now) {
+      auto prune = RecordValue(Record::kPruneReceipts);
+      Put(receipt_now, &prune);
+      Propose(raft_state, std::move(prune));
+    } else if (state_.trim_cut <= raft_state.log.StartOffset()) {
       auto cut = raft_state.log.ClosedSegmentCut(state_.ProtectedOffset());
       if (cut && cut->end_offset >= state_.initialization_end) {
         auto trim = RecordValue(Record::kTrimPrefix);
@@ -584,9 +616,9 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       }
     } else if (!reply && mutable_now) {
       if (request.op == Op::kEnqueue)
-        Enqueue(raft_state, request, std::move(client.reply));
+        Enqueue(raft_state, request, receipt_now, std::move(client.reply));
       else
-        Ack(raft_state, request, std::move(client.reply));
+        Ack(raft_state, request, receipt_now, std::move(client.reply));
       it = waiting_.erase(it);
       continue;
     } else if (!reply && client.wait_until <= now) {
@@ -602,6 +634,10 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   }
   if (pending_)
     wake_at(pending_->deadline);
+  if (ready && receipt_expiry && !take_ && can_append()) {
+    uint64_t delay = *receipt_expiry > receipt_now ? *receipt_expiry - receipt_now : 1;
+    wake_at(now + milliseconds(delay));
+  }
   if (leader && !state_.expirations.empty() && !pending_ && !take_) {
     uint64_t expiry = state_.expirations.begin()->first;
     uint64_t delay = expiry > wall ? expiry - wall : 1;
@@ -668,7 +704,9 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
                             options.lease_ms,
                             options.max_inflight,
                             options.max_log_bytes};
-  Queue queue(policy, options.cluster_id, std::move(*addresses));
+  if (options.receipts != ReceiptPolicy{} && !options.receipts.FitsBudget(policy.max_log_bytes))
+    return absl::InvalidArgumentError("Receipt windows and caps must fit the queue disk budget");
+  Queue queue(policy, options.receipts, options.cluster_id, std::move(*addresses));
   auto submit = [&](auto request, auto closed, auto reply) {
     return queue.Submit(std::move(request), std::move(closed), std::move(reply));
   };

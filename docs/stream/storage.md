@@ -31,7 +31,9 @@
 3. 在后台从上个保留快照和日志重放构造 **C 处的状态**。它只包含 `offset < C` 的状态变更。历史上在 C 时仍未终结、后来在 T 前终结的消息，可以在快照里仅保留状态和历史位置。状态重放不读取这些正文。快照另存 T 作为服务门槛，保证安装之后先重放差异，再读取正文。
 4. 将 C 的实际日志 term、C 处的 membership 和经过校验的队列状态写入快照。构造过程持有源文件与日志代次，发布前在 owner 核对当前 generation、边界、已提交的 T 和 membership。让快照及其目录持久化后，调用现有前缀回收路径发布起点，再回收旧文件。每组只运行一个回收任务，I/O 分块执行，临时空间和保留文件受预算约束。 [快照安装与回收顺序](../../src/server/cluster/raft/log/partition_snapshot.cc#L65) · [指定 cut 的 membership](../../src/server/cluster/raft/quorum/membership_history.cc#L54)
 
-当前单分区实现每轮最多重放约 1 MiB 或一个完整大批次。快照文件的发布和日志起点的同步仍在分区 owner 上串行完成。队列段大小上限为磁盘预算的四分之一，且受 `raft_data_segment_bytes` 限制。发布准入计入保留段、快照和暂存文件的大小，快照仍保留原有去重和 ACK 回执。 [队列回收](../../src/server/stream/queue_node.cc) · [快照格式](../../src/server/stream/queue_snapshot.cc)
+当前单分区实现每轮最多重放约 1 MiB 或一个完整大批次。快照文件的发布和日志起点的同步仍在分区 owner 上串行完成。队列段大小上限为磁盘预算的四分之一，且受 `raft_data_segment_bytes` 限制。发布准入计入保留段、快照和暂存文件的大小。 [队列回收](../../src/server/stream/queue_node.cc) · [快照格式](../../src/server/stream/queue_snapshot.cc)
+
+回执窗口启用后，入队和 ACK 记录带逻辑时间，淘汰记录提交后才删除到期回执。时间由 leader 的单调时钟推进，换主从已提交时间接续，因此无 leader 时窗口可以延长。快照只保存切点处的策略、时间和回执，切点之后的淘汰由尾部重放。旧版读入的回执从策略启用时计龄，超过新配额的历史条目在到期前继续保留。启用后准入为下一份快照和活跃任务的 ACK 预留空间。 [回执状态](../../src/server/stream/queue_state.cc)
 
 ### 例子
 
