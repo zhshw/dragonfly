@@ -10,6 +10,7 @@
 #include <folly/io/async/AsyncServerSocket.h>
 #include <folly/io/async/IoUringBackend.h>
 #include <folly/io/async/ScopedEventBaseThread.h>
+#include <folly/net/NetOps.h>
 #include <openssl/crypto.h>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <map>
 #include <set>
 
+#include "base/logging.h"
 #include "server/stream/nats_session.h"
 
 namespace dfly::stream {
@@ -27,6 +29,10 @@ constexpr uint16_t kMaxRequests = 4;
 constexpr size_t kMaxConnections = 32;
 constexpr size_t kOutputLimit = 2 * size_t(kMaxFrame) + 32;
 constexpr uint32_t kSendTimeoutMs = 3000;
+
+// Without a cap, send buffer autotuning absorbs several MiB per connection. Writes then finish
+// at once and the send timeout never sees a peer that has stopped reading.
+constexpr int kSendBufferBytes = 256 << 10;
 
 folly::EventBase::Options Options() {
   folly::SingletonVault::singleton()->registrationComplete();
@@ -44,6 +50,8 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
                       enable_shared_from_this<Connection> {
     Connection(Impl* server, uint64_t id, folly::NetworkSocket fd)
         : server(server), id(id), socket(new folly::AsyncIoUringSocket(server->Loop(), fd)) {
+      const int bytes = kSendBufferBytes;
+      folly::netops::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes));
       socket->setSendTimeout(kSendTimeoutMs);
       if (server->nats_)
         nats.emplace(*server->nats_, server->credential_);
@@ -268,7 +276,10 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       ScheduleFlush();
       Process();
     }
-    void writeErr(size_t, const folly::AsyncSocketException&) noexcept override {
+    void writeErr(size_t, const folly::AsyncSocketException& e) noexcept override {
+      // A peer that stops reading is reset, so it learns about the drop at once.
+      LOG(INFO) << "Closing Stream connection " << id << ": " << e.what();
+      reset_on_close = true;
       Close();
     }
 
@@ -279,7 +290,10 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
         return;
       closed->store(true, memory_order_release);
       closing->setReadCB(nullptr);
-      closing->closeNow();
+      if (reset_on_close)
+        closing->closeWithReset();
+      else
+        closing->closeNow();
       server->connections_.erase(id);
     }
 
@@ -299,6 +313,7 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     size_t writing_bytes = 0;
     bool flush_scheduled = false;
     bool close_after_output = false;
+    bool reset_on_close = false;
     uint64_t last_nats_request = 0;
     optional<NatsSession> nats;
   };

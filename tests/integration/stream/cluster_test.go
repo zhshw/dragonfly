@@ -170,6 +170,28 @@ func (c *cluster) start(i int) {
 	}()
 }
 
+func waitUnbound(t *testing.T, addresses ...string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for _, address := range addresses {
+		if address == "" {
+			continue
+		}
+		for {
+			listener, err := net.Listen("tcp4", address)
+			if err == nil {
+				listener.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("address %s still bound after the node stopped: %v", address, err)
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
 func (c *cluster) startAll() {
 	c.t.Helper()
 	for i := range c.nodes {
@@ -198,6 +220,10 @@ func (c *cluster) stop(i int, crash bool) {
 		c.t.Errorf("node %d did not stop", i)
 	}
 	n.process = nil
+
+	// Wait() returns when the process exits. The kernel may still be tearing down its io_uring
+	// instance, whose listening sockets stay bound until that work runs.
+	waitUnbound(c.t, n.raft, n.stream, n.nats)
 	if !crash && n.err != nil {
 		c.t.Errorf("node %d: %v", i, n.err)
 	}

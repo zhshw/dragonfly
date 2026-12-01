@@ -29,7 +29,7 @@ flowchart LR
 - **读驱动。** 用 `IOBufQueue` 或有界的等价缓冲解析半包与连续帧。`ReadCallback` 只做 framing、准入和轻量分类，按本轮预算分派。跨线程移动拥有明确生命周期的 payload，不能保存回调临时缓冲的 view。允许多条业务请求在途，一条 TAKE 长轮询不会停掉连接的 ACK 处理。
 - **分区准入。** 连接先保留请求/响应额度，再把请求投给分区。GroupLoop 已有任务数上限，队列还要按字节和请求类别限制。跨线程分别保留响应完成槽位与控制流量额度，避免满队列时丢失已接收操作的完成事件。发生可重试的准入拒绝时返回 BUSY。硬资源上限走连接关闭并按结果未知规则处理已提交请求。
 - **写驱动。** 业务完成后只投递一次有界结果，再由连接 EventBase 组装头部、元数据及正文缓冲。将同轮可发的响应组为一个有界 `IOBuf` 链，用 `writeChain` 提交。批量逻辑一次只持有一个在写链，限制每轮帧数、字节及年龄。Folly 负责剩余写进度。writeSuccess 释放在写计费和 correlation ID，writeErr 关闭连接。发送高低水位包含跨线程结果、队列和在写链，且合计受节点级上限控制。 [Folly 写链与发送超时](../../../folly/folly/io/async/AsyncIoUringSocket.h#L128)
-- **慢连接。** 每个写批次有发送时限，另计输出队列驻留时间，避免一直发送少量数据维持连接时耗尽内存。暂停读取只影响本连接，owner 继续推进复制、租约和其他连接。尚未发送的过期 TAKE 结果可丢弃并关闭连接，已经部分发送的响应由客户端按完整帧和租约期限处理。
+- **慢连接。** 每条连接的内核发送缓冲限制为 256 KiB。没有这个上限，自动调优会吸收数 MiB，写操作立即完成，发送期限无从生效。每个写批次有 3 s 发送期限，到期后以 RST 关闭连接，客户端能立即发现。暂停读取只影响本连接，owner 继续推进复制、租约和其他连接。已发出的租约到期后重投。 [listener.cc](../../src/server/stream/listener.cc) · [backpressure_test.go](../../tests/integration/stream/backpressure_test.go)
 - **关闭和取消。** 每个请求持有取消状态和有限截止时间。网络 EOF、错误及停止时通知分区撤销尚未派发的 TAKE 等待者。可能已追加的写入照常完成并更新状态，迟到响应按连接代次丢弃。关闭时先停 accept，取消长轮询，再下线分区并排空 I/O 完成。回调、句柄和 EventBase 按依赖次序销毁。
 
 现有 `FollyRpcServer::Connection::Next` 接收一条 Raft 请求后暂停读取，直到写完响应才继续。这符合当前组内单请求调用模型。Stream 复用 EventBase/backend 配置、accept、原生 socket 与关闭习惯，业务连接单独实现读写驱动和积压管理。 [当前 Raft RPC 连接](../../src/server/cluster/raft/transport/folly_rpc.cc#L211)
