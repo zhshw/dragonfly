@@ -295,6 +295,7 @@ bool QueueState::ApplyLease(Reader* input) {
     auto& message = messages.at(sequence);
     ++message.attempt;
     message.expires_at = expires_at;
+    lease_time = max(lease_time, expires_at - min<uint64_t>(expires_at, policy.lease_ms));
     expirations.emplace(expires_at, token);
     ++next_delivery;
   }
@@ -308,6 +309,7 @@ bool QueueState::FinishLease(Record type, Reader* input) {
       count == 0 || count > kMaxBatch) {
     return false;
   }
+  lease_time = max(lease_time, now_ms);
   for (uint16_t i = 0; i < count; ++i) {
     Id token;
     if (!input->Identifier(&token))

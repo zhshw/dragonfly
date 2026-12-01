@@ -53,6 +53,8 @@ struct ReceiptPolicy {
   bool operator==(const ReceiptPolicy&) const = default;
 };
 
+// Replicated millisecond clock: a new term resumes at the committed time, then advances
+// with the local monotonic clock. Used for receipt windows and lease deadlines.
 class ReceiptClock {
  public:
   using TimePoint = std::chrono::steady_clock::time_point;
@@ -120,6 +122,10 @@ class QueueState {
   std::map<Id, uint64_t> acknowledged;
   std::optional<ReceiptPolicy> receipt_policy;
   uint64_t receipt_time = 0;
+
+  // Latest committed lease clock, from Lease issue times and Expire records. A new term
+  // resumes from it. Logs written before this clock used leader wall-clock milliseconds.
+  uint64_t lease_time = 0;
 
  private:
   absl::Status ApplyRecord(std::string_view value, int64_t offset, uint64_t enqueued_ms,

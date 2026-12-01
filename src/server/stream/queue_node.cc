@@ -188,7 +188,7 @@ class Queue {
   Admission PlanAck(ClientRequest* client, uint64_t receipt_now, Plan* plan);
   void StartTake(RaftGroup::State state, ClientRequest client);
   bool ReadTake(RaftGroup::State state, bool leader);
-  void PlanLease(Plan* plan);
+  void PlanLease(Plan* plan, uint64_t lease_now);
   void Expire(RaftGroup::State state, uint64_t now_ms);
   absl::Status LoadCut(const raft::PartitionLog& log, QueueState* state) const;
   absl::StatusOr<bool> Compact(RaftGroup::State state, int64_t hw);
@@ -197,6 +197,7 @@ class Queue {
   QueueState state_;
   const ReceiptPolicy configured_receipts_;
   ReceiptClock receipt_clock_;
+  ReceiptClock lease_clock_;
   const string cluster_id_;
   raft::VoterConnections addresses_;
   RaftGroup* group_ = nullptr;
@@ -537,9 +538,12 @@ bool Queue::ReadTake(RaftGroup::State state, bool leader) {
   return true;
 }
 
-void Queue::PlanLease(Plan* plan) {
+void Queue::PlanLease(Plan* plan, uint64_t lease_now) {
   auto& take = *take_;
-  uint64_t deadline = WallMs() + state_.policy.lease_ms;
+
+  // The record carries the replicated lease clock. Clients receive the local wall-clock deadline.
+  uint64_t deadline = lease_now + state_.policy.lease_ms;
+  uint64_t wall_deadline = WallMs() + state_.policy.lease_ms;
   uint16_t count = take.deliveries.size();
   auto value = RecordValue(Record::kLease);
   Put(deadline, &value);
@@ -553,7 +557,7 @@ void Queue::PlanLease(Plan* plan) {
     Put(delivery.sequence, &reply);
     PutId(delivery.token, &reply);
     Put(delivery.message.attempt + 1, &reply);
-    Put(deadline, &reply);
+    Put(wall_deadline, &reply);
     PutBlob(delivery.body, &reply);
     if (take.client.request.nats_metadata) {
       Put(delivery_sequence++, &reply);
@@ -568,7 +572,6 @@ void Queue::PlanLease(Plan* plan) {
 
 optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) {
   const auto now = steady_clock::now();
-  const auto wall = WallMs();
   const auto& election = raft_state.election.state();
   const auto hw = raft_state.replication.HighWatermark();
   bool leader = !unavailable && election.role == raft::QuorumRole::kLeader;
@@ -607,6 +610,12 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
           : state_.receipt_time;
   const auto receipt_expiry = state_.NextReceiptExpiry();
 
+  // Lease deadlines use the replicated clock, so wall-clock steps and skew between leaders
+  // cannot expire a lease early or delay its redelivery.
+  const uint64_t lease_now =
+      ready ? lease_clock_.Observe(election.election.epoch, state_.lease_time, now)
+            : state_.lease_time;
+
   if (pending_) {
     if (!leader || pending_->term != election.election.epoch || pending_->deadline <= now) {
       for (auto& outcome : pending_->outcomes) {
@@ -618,7 +627,7 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       for (auto& outcome : pending_->outcomes) {
         if (!outcome.reply)
           continue;
-        if (outcome.lease_until && outcome.lease_until <= wall)
+        if (outcome.lease_until && outcome.lease_until <= lease_now)
           outcome.reply(ErrorPayload(Code::kOutcomeUnknown, "Queue lease expired during commit"));
         else
           outcome.reply(std::move(outcome.success));
@@ -644,8 +653,9 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       auto policy = RecordValue(Record::kReceiptPolicy);
       configured_receipts_.Encode(&policy);
       Propose(raft_state, std::move(policy));
-    } else if (!state_.expirations.empty() && state_.expirations.begin()->first <= wall) {
-      Expire(raft_state, wall);
+    } else if (ready && !state_.expirations.empty() &&
+               state_.expirations.begin()->first <= lease_now) {
+      Expire(raft_state, lease_now);
     } else if (receipt_expiry && *receipt_expiry <= receipt_now) {
       auto prune = RecordValue(Record::kPruneReceipts);
       Put(receipt_now, &prune);
@@ -671,7 +681,7 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   auto plan_lease = [&] {
     if (writable && take_ && !plan.lease && ReadTake(raft_state, leader) &&
         plan.Fits(12 + take_->deliveries.size() * 24))
-      PlanLease(&plan);
+      PlanLease(&plan, lease_now);
   };
   plan_lease();
   for (auto it = waiting_.begin(); it != waiting_.end();) {
@@ -738,7 +748,7 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   }
   if (leader && !state_.expirations.empty() && !pending_) {
     uint64_t expiry = state_.expirations.begin()->first;
-    uint64_t delay = expiry > wall ? expiry - wall : 1;
+    uint64_t delay = expiry > lease_now ? expiry - lease_now : 1;
     wake_at(now + milliseconds(min<uint64_t>(delay, 500)));
   }
   return next;

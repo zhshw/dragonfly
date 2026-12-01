@@ -44,8 +44,9 @@ type cluster struct {
 }
 
 type clusterConfig struct {
-	args []string
-	env  []string
+	args    []string
+	env     []string
+	nodeEnv [replicas][]string
 }
 
 func require(t *testing.T, err error) {
@@ -153,8 +154,8 @@ func (c *cluster) start(i int) {
 	require(c.t, err)
 	defer log.Close()
 	cmd := exec.Command(c.binary, append(args, c.config.args...)...)
-	if len(c.config.env) != 0 {
-		cmd.Env = append(os.Environ(), c.config.env...)
+	if len(c.config.env) != 0 || len(c.config.nodeEnv[i]) != 0 {
+		cmd.Env = append(append(os.Environ(), c.config.env...), c.config.nodeEnv[i]...)
 	}
 	cmd.Stdout, cmd.Stderr = log, log
 	require(c.t, cmd.Start())

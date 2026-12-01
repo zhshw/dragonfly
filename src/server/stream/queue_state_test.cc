@@ -303,5 +303,37 @@ TEST_F(QueueStateTest, ReceiptReservationCountsPlannedRecords) {
   EXPECT_FALSE(state.CanReserveReceipts(2, 1, 1));
 }
 
+TEST_F(QueueStateTest, LeaseClockResumesFromCommittedRecords) {
+  const Id token{9};
+  Enqueue(Id{1}, 'a');
+  Lease(token);  // Expires at 500 with the 400 ms lease, so it was issued at 100.
+  QueueState state(policy_);
+  ASSERT_TRUE(state.Apply(*log_, 3).ok());
+  EXPECT_EQ(state.lease_time, 100);
+
+  // A new term resumes at the committed lease time, not at the new leader's wall clock.
+  ReceiptClock clock;
+  ReceiptClock::TimePoint start{};
+  EXPECT_EQ(clock.Observe(2, state.lease_time, start), 100);
+  EXPECT_EQ(clock.Observe(2, state.lease_time, start + chrono::milliseconds(399)), 499);
+
+  string expire = RecordValue(Record::kExpire);
+  Put<uint64_t>(499, &expire);
+  Put<uint16_t>(1, &expire);
+  PutId(token, &expire);
+  Append(expire);
+  EXPECT_TRUE(absl::IsDataLoss(state.Apply(*log_, 4)));
+  ASSERT_TRUE(log_->TruncateTo(3, 3).ok());
+  expire = RecordValue(Record::kExpire);
+  Put<uint64_t>(500, &expire);
+  Put<uint16_t>(1, &expire);
+  PutId(token, &expire);
+  Append(expire);
+  QueueState replayed(policy_);
+  ASSERT_TRUE(replayed.Apply(*log_, 4).ok());
+  EXPECT_EQ(replayed.lease_time, 500);
+  EXPECT_EQ(replayed.ready, (set<uint64_t>{1}));
+}
+
 }  // namespace
 }  // namespace dfly::stream

@@ -11,18 +11,18 @@
 | 日志回收与快照恢复 | 提交 `TrimPrefix(C)` 后落盘快照并删除旧段，落后副本追到 `T` 才服务，按磁盘预算准入 | [retention_test.go](../../tests/integration/stream/retention_test.go) |
 | 回执保留窗口 | 入队和 ACK 回执各有时间窗与条数上限，淘汰时间随日志复制，兼容旧快照 | [receipts_test.go](../../tests/integration/stream/receipts_test.go) |
 | 分区合批提交 | 入队、ACK 和租约共用一个多记录批次，读正文不阻塞写入。16 连接发布吞吐从约 2.4k 提升到约 6.7k msg/s | [batch_test.go](../../tests/integration/stream/batch_test.go) · [STREAM-001](issues/STREAM-001-single-proposal.md) |
+| 租约复制时钟 | 租约到期改用复制时钟，墙钟跳变和节点间偏差不影响到期和重投 | [lease_clock_test.go](../../tests/integration/stream/lease_clock_test.go) · [STREAM-002](issues/STREAM-002-lease-wall-clock.md) |
 
 ## 下一步
 
-处理 [STREAM-002](issues/STREAM-002-lease-wall-clock.md)：租约截止时间改用复制的逻辑时间。
+处理 [STREAM-004](issues/STREAM-004-nats-leader-discovery.md)：NATS 客户端换主后自动找到新 leader。
 
 ## 待处理问题
 
 | 编号 | 问题 | 排期 |
 | --- | --- | --- |
-| [STREAM-002](issues/STREAM-002-lease-wall-clock.md) | 租约到期依赖 leader 墙钟 | 下一步 |
 | [STREAM-003](issues/STREAM-003-sync-compaction.md) | 回收在分区 owner 上同步写快照 | 先测阻塞时长 |
-| [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) | NATS 客户端换主后找不到 leader | 随 NATS 故障恢复 |
+| [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) | NATS 客户端换主后找不到 leader | 下一步 |
 
 ## 后续模块
 

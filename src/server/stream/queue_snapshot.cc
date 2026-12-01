@@ -111,6 +111,10 @@ bool ReadTables(Reader* reader, QueueState* state) {
     if (expires == 0)
       return false;
     state->expirations.emplace(expires, token);
+
+    // The lease clock resumes no earlier than the latest issue time of an active lease.
+    state->lease_time =
+        max(state->lease_time, expires - min<uint64_t>(expires, state->policy.lease_ms));
   }
   for (uint64_t sequence : state->ready) {
     if (state->messages.at(sequence).expires_at != 0)
