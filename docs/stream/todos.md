@@ -18,17 +18,17 @@
 
 ## 下一步
 
-[TLS](todos/tls.md)：用 Helio 的 `tls::Engine` 包装 `AsyncIoUringSocket`，开启 TLS 后放开非 loopback 监听。
+[消费控制](todos/consumer-control.md)：NACK、重投延迟、Failed 终态和 NATS 回执。
 
 ## 后续模块
 
 | 模块 | 担忧 | 对应测试 |
 | --- | --- | --- |
 | [Folly follower 异步追加](todos/follower-async-append.md) | 迟到的 I/O 完成推进了错误的持久位置 | 可控 I/O 单测注入短写、同步失败和旧任期完成。合批后先确认 follower 追加是瓶颈再实施。 |
-| [TLS](todos/tls.md) | 明文监听暴露凭据，握手占满连接名额 | 实际 TLS 连接覆盖证书失败、认证失败和拆包。握手超时和未认证连接数计入限额。 |
 | [消费控制](todos/consumer-control.md) | 超时、NACK 与 ACK 竞争，旧 token 确认了新尝试 | 用可控时钟单测各事件顺序和重试上限。三副本在租约期间切主，核对重投次数及旧 token 的 `STALE_TOKEN` 响应。 |
 | 多分区控制面 | 控制器换主时重复建组，旧路由继续引流 | 在分区创建和切换期间终止 controller。重放相同请求后核对组身份和路由代次，并验证其他分区继续处理请求。 |
 | 副本管理与均衡 | 追赶中的副本升票导致多数派失效 | 单测成员变更前置条件。进程测试暂停 learner 追赶并故障一个旧 voter，检查在追平之前保留原投票配置。 |
 | [性能验收](todos/performance.md) | 吞吐提高但尾延迟、积压或恢复时间恶化 | 在同机、同三副本持久确认条件下与 Go JetStream 配对。记录确认速率、P99、积压和换主恢复时长。 |
+| [TLS](todos/tls.md)（优先级最低，用 Folly I/O 配套 TLS） | 明文监听暴露凭据，握手占满连接名额 | 实际 TLS 连接覆盖证书失败、认证失败和拆包。握手超时和未认证连接数计入限额。 |
 
 [故障注入与复现](implementation.md#单元和进程测试) · [性能口径](implementation.md#性能验收)

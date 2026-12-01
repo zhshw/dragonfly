@@ -36,9 +36,7 @@ flowchart LR
 
 ## TLS
 
-TLS 握手位于协议前导之前，参考 NATS 连接对 TLS 的包装边界。Stream 保留 `AsyncIoUringSocket` 承载字节流，使用 OpenSSL 与有容量的 BIO pair 在同一事件循环驱动握手、解密与加密，处理 WANT_READ/WANT_WRITE。网络写驱动从加密输出缓冲提取写链。握手时间、未认证连接数、明文和密文积压都计入限额。客户端验证证书后才能发送认证。
-
-Folly 的 `AsyncSSLSocket` 派生自 `AsyncSocket`，需要单独评估其网络路径。使用 BIO pair 的实现可以保持 TCP 数据面在 `AsyncIoUringSocket` 上。这个适配先用真实 TLS 客户端验证握手、分段解密、部分写、拥塞和关闭，再开放网络业务接入。 [NATS TLS 包装](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/client.go#L6991) · [Folly TLS socket 定义](../../../folly/folly/io/async/AsyncSSLSocket.h#L76)
+TLS 握手位于协议前导之前，参考 NATS 连接对 TLS 的包装边界。优先级最低，实现使用 Folly I/O 配套的 `SSLContext` 和 `AsyncSSLSocket`，与 Stream 的 EventBase 保持一致。握手时间、未认证连接数、明文和密文积压都计入限额。客户端验证证书后才能发送认证。接入前确认 `AsyncSSLSocket` 在 `IoUringBackend` 上的实际 I/O 路径，并用真实 TLS 客户端验证握手、分段解密、部分写、拥塞和关闭，再开放网络业务接入。 [NATS TLS 包装](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/client.go#L6991) · [Folly TLS socket 定义](../../../folly/folly/io/async/AsyncSSLSocket.h#L76)
 
 ## WAL 与正文 I/O
 
