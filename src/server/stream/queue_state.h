@@ -95,7 +95,9 @@ class QueueState {
                      size_t replay_bytes = SIZE_MAX);
   int64_t ProtectedOffset() const;
   bool Recovered() const;
-  bool CanReserveReceipts(uint16_t messages) const;
+  // Planned records that are not yet applied are passed as pending counts.
+  bool CanReserveReceipts(uint16_t messages, size_t pending_enqueues = 0,
+                          uint64_t pending_messages = 0) const;
   std::optional<uint64_t> NextReceiptExpiry() const;
   void RebuildReceiptIndex();
 

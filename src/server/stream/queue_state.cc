@@ -97,10 +97,12 @@ bool QueueState::Recovered() const {
   return initialized && applied >= recovery_end;
 }
 
-bool QueueState::CanReserveReceipts(uint16_t count) const {
-  return !receipt_policy ||
-         (enqueues.size() < receipt_policy->max_enqueue &&
-          acknowledged.size() + messages.size() + count <= receipt_policy->max_ack);
+bool QueueState::CanReserveReceipts(uint16_t count, size_t pending_enqueues,
+                                    uint64_t pending_messages) const {
+  // An ACK moves one message into the ACK receipts, so it does not change this sum.
+  return !receipt_policy || (enqueues.size() + pending_enqueues < receipt_policy->max_enqueue &&
+                             acknowledged.size() + messages.size() + pending_messages + count <=
+                                 receipt_policy->max_ack);
 }
 
 optional<uint64_t> QueueState::NextReceiptExpiry() const {

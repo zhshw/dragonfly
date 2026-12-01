@@ -260,5 +260,48 @@ TEST(ReceiptClockTest, NewTermStartsAtCommittedTime) {
   EXPECT_EQ(clock.Observe(2, 65, start + hours(20) + milliseconds(21)), 65);
 }
 
+TEST_F(QueueStateTest, BatchAppliesRecordsInPlanOrder) {
+  const Id a{1}, b{2}, token{9};
+  string lease = RecordValue(Record::kLease);
+  Put<uint64_t>(500, &lease);
+  Put<uint16_t>(1, &lease);
+  Put<uint64_t>(1, &lease);
+  PutId(token, &lease);
+  string ack = RecordValue(Record::kAck);
+  Put<uint16_t>(1, &ack);
+  PutId(token, &ack);
+
+  // One batch carries a Lease, a later ACK of that lease and a new enqueue.
+  log_.reset();
+  filesystem::remove_all(dir_);
+  Reopen();
+  const vector<string> first{QueueState(policy_).Initialization(), EnqueueValue(a, 'a')};
+  ASSERT_TRUE(log_->Append(raft::MakeDataBatch(0, 1, 100, first).value(), 1).ok());
+  const vector<string> batch{lease, ack, EnqueueValue(b, 'b')};
+  ASSERT_TRUE(log_->Append(raft::MakeDataBatch(2, 1, 100, batch).value(), 1).ok());
+  QueueState state(policy_);
+  ASSERT_TRUE(state.Apply(*log_, 5).ok());
+  EXPECT_EQ(state.applied, 5);
+  EXPECT_FALSE(state.messages.contains(1));
+  EXPECT_TRUE(state.acknowledged.contains(token));
+  EXPECT_EQ(state.enqueues.at(b).first, 2);
+  EXPECT_EQ(state.ready, (set<uint64_t>{2}));
+  const auto& message = state.messages.at(2);
+  auto read = log_->Read(message.offset, 5, 0);
+  ASSERT_TRUE(read.ok());
+  EXPECT_EQ(read->substr(message.body_offset, message.length), string(480, 'b'));
+}
+
+TEST_F(QueueStateTest, ReceiptReservationCountsPlannedRecords) {
+  Enable({100, 200, 3, 3});
+  Enqueue(Id{1}, 'a', 3);
+  QueueState state(policy_);
+  ASSERT_TRUE(state.Apply(*log_, 3).ok());
+  EXPECT_TRUE(state.CanReserveReceipts(1));
+  EXPECT_TRUE(state.CanReserveReceipts(1, 1, 1));
+  EXPECT_FALSE(state.CanReserveReceipts(1, 2, 2));
+  EXPECT_FALSE(state.CanReserveReceipts(2, 1, 1));
+}
+
 }  // namespace
 }  // namespace dfly::stream

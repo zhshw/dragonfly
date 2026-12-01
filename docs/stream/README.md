@@ -6,7 +6,8 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [实现清单](todos.md) | 第一阶段实现和验收，后续模块 |
+| [实现清单](todos.md) | 已完成模块、下一步和后续模块 |
+| [问题记录](issues/README.md) | 源码中确认的问题、影响和处理决策 |
 | [源码调研](research.md) | Dragonfly、Kafka、Redpanda、NATS JetStream 的源码对照和架构选择 |
 | [高可用设计](ha.md) | 对照 Go JetStream 的发布确认、消费换主、快照追赶与成员变更 |
 | [分区与客户端语义](design.md) | Raft 组、幂等、租约、重投和背压 |
@@ -17,4 +18,4 @@
 
 首个实现目标是**一个静态配置的三副本分区**。队列进程用专用 Stream 端口提供业务请求，副本走内部 Raft 端口。原型先验证入队、领取、确认和换主，再完成积压下的快照回收、磁盘背压和整组重启。控制器队列目录和进程内多组承载在这之后引入。
 
-第一阶段三副本原型已通过 Linux Folly 进程验收。当前支持 loopback 明文联调，TLS 和日志回收在后续阶段。调研的源码基线为 Dragonfly `1a1c1f71`、Kafka `5b648ca9cb`、Redpanda `d994487` 和 NATS Server `57756b1`。 [验收范围](todos.md)
+三副本单分区已通过 Linux Folly 进程验收，包括 NATS 兼容入口、日志回收和回执保留窗口。当前只支持明文连接，TLS 在后续阶段。调研的源码基线为 Dragonfly `1a1c1f71`、Kafka `5b648ca9cb`、Redpanda `d994487` 和 NATS Server `57756b1`。 [验收范围](todos.md)
