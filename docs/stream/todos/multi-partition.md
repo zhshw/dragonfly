@@ -12,8 +12,22 @@
 ## 阶段
 
 1. **静态多分区。** `--stream_partitions=N` 在同一进程打开 N 个队列组，组间共享 Raft、Stream、NATS 端口，每组有独立目录、日志、状态机和执行器。
-2. **controller 队列目录。** 队列和分区分配写入元数据日志，节点按分配打开或关闭分区组，替代静态参数。
-3. **路由代次和切换。** 分区分配带代次，客户端按代次更新路由，旧代次的请求被拒绝。
+2. **slot 路由。** 沿用 Raft KV 的 16384 个 slot。入队按去重键算 slot，slot 表决定它属于哪个分区。先由静态参数均分，再接 controller。
+3. **controller 队列目录。** 复用元数据日志、broker 注册、`GroupLeaderRecord` 和 `ctl:req:` 幂等请求。分区组和 slot 归属写入元数据，节点按分配打开分区组。
+4. **slot 迁移。** 仿照 KV 的冻结、复制、切换流程，但只搬这个 slot 的去重回执，已入队的消息留在原分区消费完。
+
+## slot 设计
+
+- **slot 的来源。** 去重键 `KeySlot(Nats-Msg-Id)`，原生协议用 `request_id`。没有去重键的发布在本节点领导的分区之间轮转。
+- **归属。** 每个 slot 记录 `(partition, generation)`，与 KV 的 `SlotAssignmentRecord` 相同。分区组只接受自己拥有的 slot 的入队，否则返回带新归属的 `MOVED`。
+- **迁移 slot s，从 P 到 Q。**
+  1. P 提交 `Freeze(s, gen)`，之后 s 的入队返回 `TRYAGAIN`，领取和 ACK 照常。
+  2. Q 从 P 拉取 s 的入队回执，带摘要，提交 `ImportReceipts(s, gen)`。
+  3. controller 把 s 切到 `(Q, gen+1)`。Q 观察到新归属并应用回执后开放入队。
+  4. P 提交 `Release(s)` 删除这些回执。P 里 s 的旧消息继续正常领取。
+- **与 KV 的差别。** KV 搬整份数据，冻结时长随数据量增长。队列只搬回执，数量受 `--stream_max_enqueue_receipts` 限制，所以迁移要求先启用回执窗口。迁移后用同一个去重键重试会落在 Q，并在 Q 的回执里查到原序号。
+- **顺序。** 切换前后同一个 slot 的消息分在两个分区，跨分区不保证先后。需要按键有序时，Q 可等 P 里 s 的消息全部终结后再投递，作为后续选项。
+- **客户端路由。** 原生协议收到 `MOVED` 后自己改连。nats.go 不处理 `MOVED`，NATS 入口由服务端把请求转给分区 leader，拉取从各分区合并。
 
 ## 静态多分区（已完成）
 
@@ -26,9 +40,10 @@
 
 - [x] **按分区分发 Raft RPC。** 一个 `RaftServer` 按请求的 partition 转给对应组。未知分区返回错误，不影响其他组。
 - [x] **按分区分发客户端请求。** Stream 和 NATS 监听把请求交给 `resource.partition` 对应的组。`INFO` 返回该分区的 leader。各组 leader 可以在不同节点。
-- [ ] **NATS 多分区。** 发布按 `Nats-Msg-Id` 哈希到分区，无 ID 时轮转。拉取从本节点为 leader 的分区取，回执 subject 带分区号。
-- [ ] **controller 目录。** 新增队列元数据记录：创建队列、分区数、副本放置。重复请求按队列 ID 幂等，controller 换主后不重复建组。
-- [ ] **路由代次。** 分配变更提交新代次，数据组提交停写后旧代次失效。
+- [ ] **slot 归属。** 分区状态机记录拥有的 slot 和 generation，回执记下 slot。入队校验归属，不属于本分区返回 `MOVED`。静态参数把 16384 个 slot 均分给 N 个分区。
+- [ ] **NATS 多分区。** 发布按 `KeySlot(Nats-Msg-Id)` 选分区，leader 不在本节点时服务端转发。拉取合并各分区，回执 subject 带分区号。
+- [ ] **controller 目录。** 复用 KV 的元数据日志和 `ctl:req:` 幂等请求，新增队列和分区组记录。controller 换主后重放同一请求不重复建组。
+- [ ] **slot 迁移。** `Freeze`、`ImportReceipts`、`Release` 三种记录，controller 按 KV 的迁移状态机推进。
 
 ## 验收
 
@@ -38,4 +53,5 @@
 | 故障隔离 | 停掉一个分区 leader 所在节点，其他节点上的分区不中断，故障分区选出新 leader 后继续。 |
 | 未知分区 | 请求不存在的分区返回 `UNKNOWN_PARTITION`，Raft RPC 带未知分区被拒绝。 |
 | controller 换主 | 建队列期间终止 controller，重放相同请求，组身份和分区数不变。 |
-| 路由代次 | 切换分区分配期间，旧代次请求被拒绝，其他分区照常处理。 |
+| slot 迁移 | 迁移期间用同一个 `Nats-Msg-Id` 反复重试，切换后得到原序号，消息只入队一次。冻结期间其他 slot 照常入队，原分区的旧消息照常领取。 |
+| 迁移中故障 | 在冻结、导入、切换各步终止 controller 或分区 leader，重启后迁移继续或停在可重试状态，slot 只有一个拥有者。 |

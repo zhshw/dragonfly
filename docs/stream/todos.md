@@ -20,7 +20,7 @@
 
 ## 下一步
 
-[多分区控制面](todos/multi-partition.md)：静态多分区已完成。下一项是 NATS 多分区，再接 controller 队列目录。
+[多分区控制面](todos/multi-partition.md)：静态多分区已完成。下一项是 slot 归属：入队按去重键算 slot，分区只接受自己的 slot，迁移时只搬回执。
 
 ## 后续模块
 
