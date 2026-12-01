@@ -23,6 +23,15 @@ slot 方案是两级映射，和 Redis Cluster 相同：
 | `PUB work.tasks`，带 `Nats-Msg-Id: a1` | `a1` | `a1` |
 | ENQUEUE，路由键 `user:{7}:mail` | `user:{7}:mail` | `7` |
 
+## 比较口径
+
+两种方案要在相同分区数下比较。全局有序、序号连续、`Nats-Expected-Last-Sequence` 只属于单个 stream，NATS 一分区就没有这些。slot 方案只有一个分区时也全都有。拿单个 stream 和多分区 slot 方案比，会把“分区”本身的代价误算成 slot 方案的缺点。
+
+同理，以下几项不是两种方案的差别：
+
+- **转发到 leader。** NATS 集群里非 leader 节点收到的发布，也要经集群路由转给 stream leader。slot 方案转给分区 leader，次数相同。
+- **按分区单独运维。** 每个 stream 能单独备份、镜像、限额，这是运维工具的问题。slot 方案的每个分区也是一个独立 Raft 组，可以提供同样的工具。
+
 ## NATS 分区设计的缺陷
 
 JetStream 没有分区。一个 stream 就是一个 Raft 组，横向扩展的做法是在账户里配置 subject 映射，例如把 `work.*` 映射到 `work.{{partition(4,1)}}.{{wildcard(1)}}`，再建 `WORK-0` 到 `WORK-3` 四个 stream 分别绑定 `work.0.>` 到 `work.3.>`。服务端对指定 token 算 FNV-1a 哈希，对分区数取模，改写 subject。 [partition 映射](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/subject_transform.go#L276) · [哈希取模](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/subject_transform.go#L476) · [stream subject 不能重叠](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/jetstream_cluster.go#L1239)
@@ -103,6 +112,15 @@ Raft KV 已经实现了 slot 表、迁移状态机和 controller。队列分区�
 - 不分区时完全兼容。
 - 分区后，NATS 分区方案能提供的语义 slot 方案全部提供，并且迁移时去重、条件发布和 subject 内顺序都不失效。
 - 需要整个 stream 全局顺序的应用只能用一个分区，在 NATS 里也只能用一个 stream。
+
+## 代价与限制
+
+- **服务端实现量。** slot 表、迁移状态机、回执镜像、排空放行、合并拉取和归属校验都在服务端完成。NATS 把分区分配和迁移交给应用，服务端只改写 subject。
+- **迁移等待。** 迁移保序要求目标分区等源分区排空这个 slot。最坏情况下，等待时间约为源分区里最老那条消息剩下的重试时间，即 `max_attempts × (lease_ms + backoff)`。入队不停，只有冻结到切换之间返回 `TRYAGAIN`。不想等时，可以把未处理完的正文复制到目标分区先投递，这要搬正文并处理在途租约，作为后续选项。
+- **顺序的含义。** 保证的是同一 slot 内的投递顺序，与单分区相同。多个 worker 并发处理时，处理完成的先后不受保证。需要按键串行处理时，要限制每个 tag 同时只有一条在途，单分区也一样。
+- **热点 tag 拆不开。** 一个 `{tag}` 只能在一个 slot，和 Redis 相同。由使用方选择标签粒度。
+- **迁移前要启用回执窗口。** 否则要搬的回执没有上限。
+- **尚未实现。** 以上是设计。转发延迟、合并拉取的公平性、迁移各步的故障恢复都还没有实现和测试，验收项见 [多分区控制面](todos/multi-partition.md)。NATS 的映射方式已在生产中使用。
 
 ## 结论
 
