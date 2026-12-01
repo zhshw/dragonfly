@@ -9,6 +9,7 @@
 #include <chrono>
 #include <map>
 #include <set>
+#include <vector>
 
 #include "server/stream/protocol.h"
 
@@ -18,7 +19,12 @@ class PartitionLog;
 
 namespace dfly::stream {
 
+// Attempts of logs without a RetryPolicy record. Init records always carry this value.
 inline constexpr uint32_t kMaxAttempts = 5;
+// Admission reserves control records for every remaining attempt, so this bound stays small.
+inline constexpr uint32_t kMaxRetryAttempts = 100;
+inline constexpr size_t kMaxBackoffSteps = 16;
+inline constexpr uint32_t kMaxRetryDelayMs = 3600000;
 inline constexpr uint64_t kLogHeadroom = 64 << 10;
 
 struct QueuePolicy {
@@ -36,8 +42,15 @@ enum class Record : uint8_t {
   kExpire,
   kTrimPrefix,
   kReceiptPolicy,
-  kPruneReceipts
+  kPruneReceipts,
+  kNack,
+  kTouch,
+  kRetryPolicy,
+  kPruneFailed
 };
+
+enum class NackKind : uint8_t { kBackoff = 0, kDelay = 1, kTerminate = 2 };
+enum class FailReason : uint8_t { kNack = 1, kExpired = 2, kTerminated = 3 };
 
 struct ReceiptPolicy {
   uint32_t enqueue_ms = 0;
@@ -52,6 +65,29 @@ struct ReceiptPolicy {
   static bool Decode(Reader* input, ReceiptPolicy* policy);
   bool operator==(const ReceiptPolicy&) const = default;
 };
+
+// Redelivery limit, delays and Failed retention. Without a record the queue uses the
+// original behavior: five attempts, immediate redelivery and no retained Failed messages.
+struct RetryPolicy {
+  uint32_t max_attempts = kMaxAttempts;
+  std::vector<uint32_t> backoff_ms;
+  uint32_t failed_ms = 0;
+  uint32_t max_failed = 0;
+
+  bool Valid() const;
+  bool Retains() const {
+    return max_failed != 0;
+  }
+  uint32_t Backoff(uint32_t attempt) const;
+  uint64_t SnapshotBudget() const;
+  void Encode(std::string* output) const;
+  static bool Decode(Reader* input, RetryPolicy* policy);
+  bool operator==(const RetryPolicy&) const = default;
+};
+
+// Both tables must fit twice, for the published and the temporary snapshot.
+bool FitsSnapshotBudget(const std::optional<ReceiptPolicy>& receipts, const RetryPolicy& retry,
+                        uint64_t disk_bytes);
 
 // Replicated millisecond clock: a new term resumes at the committed time, then advances
 // with the local monotonic clock. Used for receipt windows and lease deadlines.
@@ -73,6 +109,16 @@ struct Message {
   uint64_t enqueued_ms;
   uint32_t attempt = 0;
   uint64_t expires_at = 0;
+
+  // Lease clock time before which a returned message is not delivered again. 0 when ready.
+  uint64_t available_at = 0;
+};
+
+struct FailedMessage {
+  uint64_t sequence;
+  Message message;
+  FailReason reason;
+  uint64_t failed_at;
 };
 
 struct Receipt {
@@ -102,6 +148,15 @@ class QueueState {
                           uint64_t pending_messages = 0) const;
   std::optional<uint64_t> NextReceiptExpiry() const;
   void RebuildReceiptIndex();
+  void RebuildFailedIndex();
+  std::optional<uint64_t> NextFailedExpiry() const;
+  uint64_t ReadyCount() const {
+    return ready.size() + delayed.size();
+  }
+  // Position of the oldest retained Failed message, or the next position when none is left.
+  uint64_t FailedStart() const {
+    return failed.empty() ? next_failed : failed.begin()->first;
+  }
 
   QueuePolicy policy;
   bool initialized = false;
@@ -116,6 +171,9 @@ class QueueState {
   uint64_t next_delivery = 1;
   std::map<uint64_t, Message> messages;
   std::set<uint64_t> ready;
+
+  // Returned messages waiting for their redelivery time, as (available_at, sequence).
+  std::set<std::pair<uint64_t, uint64_t>> delayed;
   std::map<Id, uint64_t> leased;
   std::set<std::pair<uint64_t, Id>> expirations;
   std::map<Id, Receipt> enqueues;
@@ -127,6 +185,15 @@ class QueueState {
   // resumes from it. Logs written before this clock used leader wall-clock milliseconds.
   uint64_t lease_time = 0;
 
+  RetryPolicy retry;
+
+  // Set once a RetryPolicy record applies. Snapshots then use the format that carries it.
+  bool retry_configured = false;
+
+  // Retained Failed messages by failure position. Positions start at 1 and never repeat.
+  std::map<uint64_t, FailedMessage> failed;
+  uint64_t next_failed = 1;
+
  private:
   absl::Status ApplyRecord(std::string_view value, int64_t offset, uint64_t enqueued_ms,
                            const char* batch);
@@ -134,10 +201,16 @@ class QueueState {
                     Reader* reader);
   bool ApplyLease(Reader* reader);
   bool FinishLease(Record type, Reader* reader);
+  bool ApplyNack(Reader* reader);
+  bool ApplyTouch(Reader* reader);
+  void Return(std::map<uint64_t, Message>::iterator message, uint64_t now, FailReason limit,
+              NackKind kind = NackKind::kBackoff, uint32_t delay_ms = 0);
+  void TrimFailed(size_t limit);
   void PruneReceipts();
 
   std::set<std::pair<uint64_t, Id>> enqueue_times_;
   std::set<std::pair<uint64_t, Id>> ack_times_;
+  std::multiset<int64_t> failed_offsets_;
 };
 
 }  // namespace dfly::stream

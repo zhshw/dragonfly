@@ -114,12 +114,20 @@ optional<Request> ParseRequest(Op op, string_view payload) {
       }
       break;
     case Op::kAck:
+    case Op::kNack:
       if (!reader.Number(&request.count) || request.count == 0 || request.count > kMaxBatch)
         return nullopt;
       request.tokens.resize(request.count);
       for (auto& token : request.tokens) {
         if (!reader.Identifier(&token))
           return nullopt;
+      }
+      break;
+    case Op::kFailed:
+      if (!reader.Number(&request.from) || !reader.Number(&request.count) || request.count == 0 ||
+          request.count > kMaxBatch || !reader.Number(&request.max_response_bytes) ||
+          request.max_response_bytes < 10) {
+        return nullopt;
       }
       break;
     default:

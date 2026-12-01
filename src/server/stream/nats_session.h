@@ -17,6 +17,9 @@ struct NatsConfig {
 
   // NATS host:port of every voter, advertised as connect_urls for leader failover.
   std::vector<std::string> connect_urls = {};
+
+  // Delivery attempts before a message becomes Failed, reported as max_deliver.
+  uint32_t max_deliver = 5;
 };
 
 // Translates a small JetStream request surface into the same queue operations as Stream v1.

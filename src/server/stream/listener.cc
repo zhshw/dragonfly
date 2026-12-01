@@ -167,7 +167,7 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       auto request = ParseRequest(header.op, payload);
       if (!request)
         return ReplyTo(header, ErrorPayload(Code::kBadRequest, "Invalid Stream request"));
-      if (header.op == Op::kTake)
+      if (header.op == Op::kTake || header.op == Op::kFailed)
         request->max_response_bytes = min<uint32_t>(request->max_response_bytes, frame_limit - 12);
       weak_ptr<Connection> weak = shared_from_this();
       if (!server->handler_(std::move(*request), closed,

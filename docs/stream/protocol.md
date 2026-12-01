@@ -43,11 +43,11 @@ TCP 上使用 TLS，先验证服务器证书，再发送协议前导和认证信
 | 5 `TAKE` | `resource, u16 max_count, u32 max_response_bytes, u32 wait_ms` | `list<(u64 sequence, token, u32 attempt, u64 expires_at_ms, bytes32 body)>` |
 | 6 `ACK` | `resource, list<token>` | `list<u16> item_statuses` |
 | 7 `NACK` | `resource, list<token>` | `list<u16> item_statuses` |
-| 8 `FAILED` | `resource, u64 from_sequence, u16 max_count, u32 max_response_bytes` | `u64 next_sequence, list<(u64 sequence, u8 reason, bytes32 body)>` |
+| 8 `FAILED` | `resource, u64 from_position, u16 max_count, u32 max_response_bytes` | `u64 next_position, list<(u64 position, u64 sequence, u8 reason, u32 attempt, bytes32 body)>` |
 
 第一个请求是 HELLO，后接 AUTH。客户端分别等到两次握手响应，随后才能流水发送业务帧。相同 correlation ID 在响应完成前只能使用一次，重复时关闭连接。`AUTH` 身份跨 voter 一致，用于分区授权和生产者去重。凭证配置分别授予 producer、worker 和 admin 权限，认证数据禁止进访问日志或追踪。内部 Raft 地址不会作为业务 leader hint 返回。
 
-`INFO` 的角色枚举为 0 Unknown、1 Follower、2 Leader，`ready` 为 0 或 1。未知 leader 时 host 为空且 port 为 0。TAKE 和 FAILED 的 `max_response_bytes` 计入状态码与全部返回字段，帧头另受协商上限约束。FAILED 起始序号为包含式，返回游标可以继续分页。失败原因为 1 NACK 达重试上限、2 租约到期达上限。表中的时间单位均为毫秒，绝对时刻以 Unix epoch 为基准。
+`INFO` 的角色枚举为 0 Unknown、1 Follower、2 Leader，`ready` 为 0 或 1。未知 leader 时 host 为空且 port 为 0。TAKE 和 FAILED 的 `max_response_bytes` 计入状态码与全部返回字段，帧头另受协商上限约束。FAILED 按失败位置分页，起始位置为包含式，0 表示最早一条，返回游标可以继续分页。早于保留起点返回 OUT_OF_RANGE。失败原因为 1 NACK 达重试上限、2 租约到期达上限、3 NATS `+TERM`。表中的时间单位均为毫秒，绝对时刻以 Unix epoch 为基准。
 
 ## 状态码与重试
 

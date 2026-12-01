@@ -24,7 +24,19 @@ inline constexpr uint32_t kMaxMessage = 1 << 20;
 inline constexpr uint32_t kMaxWaitMs = 5000;
 inline constexpr uint16_t kMaxBatch = 128;
 
-enum class Op : uint16_t { kHello = 1, kAuth, kInfo, kEnqueue, kTake, kAck };
+enum class Op : uint16_t {
+  kHello = 1,
+  kAuth,
+  kInfo,
+  kEnqueue,
+  kTake,
+  kAck,
+  kNack,
+  kFailed,
+
+  // In-process only, used by the NATS adapter for +WPI. Never parsed from the wire.
+  kTouch = 0x100,
+};
 enum class Code : uint16_t {
   kOk = 0,
   kBadRequest = 1,
@@ -37,6 +49,8 @@ enum class Code : uint16_t {
   kOutcomeUnknown = 9,
   kIdempotencyConflict = 10,
   kStaleToken = 11,
+  kTokenAlreadySettled = 12,
+  kOutOfRange = 13,
   kResponseTooSmall = 14,
   kBusy = 15,
 };
@@ -105,6 +119,14 @@ struct Request {
   uint16_t count = 0;
   uint32_t max_response_bytes = 0;
   uint32_t wait_ms = 0;
+
+  // FAILED: first failure position to return, inclusive.
+  uint64_t from = 0;
+
+  // NACK variant and explicit delay, set only by the NATS adapter. 0 uses the retry backoff,
+  // 1 delays by delay_ms and 2 moves the message straight to Failed.
+  uint8_t nack_kind = 0;
+  uint32_t delay_ms = 0;
 
   // The in-process NATS adapter requests delivery metadata; the Stream wire layout stays fixed.
   bool nats_metadata = false;

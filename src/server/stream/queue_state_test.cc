@@ -58,9 +58,9 @@ class QueueStateTest : public testing::Test {
     Append(value);
   }
 
-  void Lease(Id token, uint64_t sequence = 1) {
+  void Lease(Id token, uint64_t sequence = 1, uint64_t expires_at = 500) {
     string lease = RecordValue(Record::kLease);
-    Put<uint64_t>(500, &lease);
+    Put<uint64_t>(expires_at, &lease);
     Put<uint16_t>(1, &lease);
     Put(sequence, &lease);
     PutId(token, &lease);
@@ -74,6 +74,35 @@ class QueueStateTest : public testing::Test {
     if (receipt_time)
       Put(*receipt_time, &ack);
     Append(ack);
+  }
+
+  void Nack(Id token, uint64_t now, NackKind kind = NackKind::kBackoff, uint32_t delay = 0) {
+    string nack = RecordValue(Record::kNack);
+    Put(now, &nack);
+    Put(static_cast<uint8_t>(kind), &nack);
+    Put(delay, &nack);
+    Put<uint16_t>(1, &nack);
+    PutId(token, &nack);
+    Append(nack);
+  }
+
+  void Expire(Id token, uint64_t now) {
+    string expire = RecordValue(Record::kExpire);
+    Put(now, &expire);
+    Put<uint16_t>(1, &expire);
+    PutId(token, &expire);
+    Append(expire);
+  }
+
+  void Retry(const RetryPolicy& policy) {
+    auto value = RecordValue(Record::kRetryPolicy);
+    policy.Encode(&value);
+    Append(value);
+  }
+
+  // Applies everything appended so far and expects the given status.
+  absl::Status Catch(QueueState* state) {
+    return state->Apply(*log_, log_->End().end_offset);
   }
 
   void Enable(ReceiptPolicy policy) {
@@ -364,6 +393,200 @@ TEST_F(QueueStateTest, SnapshotBuildsOffOwnerAndPublishesOnInstall) {
   auto restored = ReadQueueSnapshot(*log_, {1, 3}, policy_, "cluster");
   ASSERT_TRUE(restored.ok()) << restored.status();
   EXPECT_EQ(restored->ready, (set<uint64_t>{1, 2}));
+}
+
+TEST_F(QueueStateTest, FirstSettlementWinsAndLaterRecordsAreInvalid) {
+  const Id token{9};
+  Retry({3, {}, 1000, 4});
+  Enqueue(Id{1}, 'a');
+  Lease(token);
+  Ack(token);
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_TRUE(state.acknowledged.contains(token));
+  EXPECT_TRUE(state.messages.empty());
+
+  // A NACK or Expire after the ACK no longer matches a lease. The planner answers such
+  // requests from the applied state and never appends them.
+  for (int order = 0; order < 2; ++order) {
+    QueueState replay(policy_);
+    ASSERT_TRUE(Catch(&replay).ok());
+    if (order == 0)
+      Nack(token, 300);
+    else
+      Expire(token, 600);
+    EXPECT_TRUE(absl::IsDataLoss(Catch(&replay)));
+    ASSERT_TRUE(log_->TruncateTo(5, 5).ok());
+  }
+
+  // NACK first: the message returns to Ready with a new attempt, the old token is gone.
+  const Id second{10};
+  Enqueue(Id{2}, 'b');
+  Lease(second, 2);
+  Nack(second, 300);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_FALSE(state.leased.contains(second));
+  EXPECT_EQ(state.ready, (set<uint64_t>{2}));
+  EXPECT_EQ(state.messages.at(2).attempt, 1);
+  Ack(second);
+  EXPECT_TRUE(absl::IsDataLoss(Catch(&state)));
+}
+
+TEST_F(QueueStateTest, AttemptLimitMovesMessagesToFailedWithReason) {
+  Retry({2, {}, 1000, 4});
+  Enqueue(Id{1}, 'a');
+  Enqueue(Id{2}, 'b');
+  Lease(Id{11}, 1);
+  Nack(Id{11}, 100);
+  Lease(Id{12}, 1, 600);
+  Nack(Id{12}, 200);
+  Lease(Id{21}, 2, 700);
+  Expire(Id{21}, 700);
+  Lease(Id{22}, 2, 1200);
+  Expire(Id{22}, 1200);
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_TRUE(state.messages.empty());
+  ASSERT_EQ(state.failed.size(), 2);
+  EXPECT_EQ(state.failed.at(1).sequence, 1);
+  EXPECT_EQ(state.failed.at(1).reason, FailReason::kNack);
+  EXPECT_EQ(state.failed.at(1).message.attempt, 2);
+  EXPECT_EQ(state.failed.at(2).sequence, 2);
+  EXPECT_EQ(state.failed.at(2).reason, FailReason::kExpired);
+  EXPECT_EQ(state.ProtectedOffset(), state.failed.at(1).message.offset);
+
+  // Terminate skips the remaining attempts.
+  Enqueue(Id{3}, 'c');
+  Lease(Id{31}, 3, 1300);
+  Nack(Id{31}, 900, NackKind::kTerminate);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_EQ(state.failed.at(3).reason, FailReason::kTerminated);
+  EXPECT_EQ(state.failed.at(3).message.attempt, 1);
+}
+
+TEST_F(QueueStateTest, LegacyLimitDropsMessagesWithoutRetryPolicy) {
+  Enqueue(Id{1}, 'a');
+  for (uint64_t i = 0; i < kMaxAttempts; ++i) {
+    Lease(Id{uint8_t(10 + i)}, 1, 500 * (i + 1));
+    Expire(Id{uint8_t(10 + i)}, 500 * (i + 1));
+  }
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_TRUE(state.messages.empty());
+  EXPECT_TRUE(state.failed.empty());
+  EXPECT_FALSE(state.retry_configured);
+}
+
+TEST_F(QueueStateTest, RedeliveryDelayUsesTheLeaseClock) {
+  Retry({5, {100, 1000}, 0, 0});
+  Enqueue(Id{1}, 'a');
+  Lease(Id{11}, 1, 500);
+  Nack(Id{11}, 150);
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_TRUE(state.ready.empty());
+  EXPECT_EQ(state.delayed, (set<pair<uint64_t, uint64_t>>{{250, 1}}));
+  EXPECT_EQ(state.ReadyCount(), 1);
+
+  // A lease issued before the message is due is invalid. Lease expiry 600 means issue at 200.
+  Lease(Id{12}, 1, 600);
+  EXPECT_TRUE(absl::IsDataLoss(Catch(&state)));
+  ASSERT_TRUE(log_->TruncateTo(5, 5).ok());
+  QueueState replay(policy_);
+  ASSERT_TRUE(Catch(&replay).ok());
+  Lease(Id{12}, 1, 650);
+  ASSERT_TRUE(Catch(&replay).ok());
+  EXPECT_TRUE(replay.delayed.empty());
+  EXPECT_EQ(replay.messages.at(1).attempt, 2);
+
+  // The second step repeats for later attempts. An explicit NACK delay overrides it.
+  Expire(Id{12}, 650);
+  ASSERT_TRUE(Catch(&replay).ok());
+  EXPECT_EQ(replay.messages.at(1).available_at, 1650);
+  Lease(Id{13}, 1, 2100);
+  Nack(Id{13}, 1700, NackKind::kDelay, 30);
+  ASSERT_TRUE(Catch(&replay).ok());
+  EXPECT_EQ(replay.messages.at(1).available_at, 1730);
+}
+
+TEST_F(QueueStateTest, TouchExtendsTheCurrentLeaseOnly) {
+  const Id token{9};
+  Enqueue(Id{1}, 'a');
+  Lease(token);
+  string touch = RecordValue(Record::kTouch);
+  Put<uint64_t>(800, &touch);
+  Put<uint16_t>(1, &touch);
+  PutId(token, &touch);
+  Append(touch);
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_EQ(state.messages.at(1).expires_at, 800);
+  EXPECT_EQ(state.messages.at(1).attempt, 1);
+  EXPECT_EQ(state.lease_time, 400);
+  Expire(token, 700);
+  EXPECT_TRUE(absl::IsDataLoss(Catch(&state)));
+}
+
+TEST_F(QueueStateTest, FailedAndDelayedSurviveSnapshotAndPruneUnpinsTheLog) {
+  Retry({1, {300}, 500, 2});
+  Enqueue(Id{1}, 'a');
+  Enqueue(Id{2}, 'b');
+  Enqueue(Id{3}, 'c');
+  Lease(Id{11}, 1, 500);
+  Nack(Id{11}, 120);
+  Lease(Id{12}, 2, 600);
+  Expire(Id{12}, 600);
+  QueueState state(policy_);
+  ASSERT_TRUE(Catch(&state).ok());
+  ASSERT_EQ(state.failed.size(), 2);
+  EXPECT_EQ(state.NextFailedExpiry(), 620);
+
+  raft::MembershipHistory membership;
+  ASSERT_TRUE(membership.Update(*log_).ok());
+  const raft::LogPosition cut{1, log_->End().end_offset};
+  Trim(1);
+  ASSERT_TRUE(Catch(&state).ok());
+  QueueState image(policy_);
+  ASSERT_TRUE(image.Apply(*log_, cut.end_offset).ok());
+  const auto end = log_->End().end_offset;
+  ASSERT_TRUE(WriteQueueSnapshot(image, end, end, "cluster", membership, log_.get()).ok());
+  auto restored = ReadQueueSnapshot(*log_, cut, policy_, "cluster");
+  ASSERT_TRUE(restored.ok()) << restored.status();
+  EXPECT_EQ(restored->retry, image.retry);
+  EXPECT_TRUE(restored->retry_configured);
+  EXPECT_EQ(restored->lease_time, image.lease_time);
+  EXPECT_EQ(restored->next_failed, 3);
+  ASSERT_EQ(restored->failed.size(), 2);
+  EXPECT_EQ(restored->failed.at(1).reason, FailReason::kNack);
+  EXPECT_EQ(restored->failed.at(2).reason, FailReason::kExpired);
+  EXPECT_EQ(restored->ready, (set<uint64_t>{3}));
+  EXPECT_EQ(restored->ProtectedOffset(), state.failed.at(1).message.offset);
+
+  // Failed bodies pin the log until the retention time passes.
+  string prune = RecordValue(Record::kPruneFailed);
+  Put<uint64_t>(700, &prune);
+  Append(prune);
+  ASSERT_TRUE(Catch(&state).ok());
+  ASSERT_EQ(state.failed.size(), 1);
+  EXPECT_EQ(state.FailedStart(), 2);
+  prune = RecordValue(Record::kPruneFailed);
+  Put<uint64_t>(1100, &prune);
+  Append(prune);
+  ASSERT_TRUE(Catch(&state).ok());
+  EXPECT_TRUE(state.failed.empty());
+  EXPECT_EQ(state.FailedStart(), 3);
+  EXPECT_EQ(state.ProtectedOffset(), state.messages.at(3).offset);
+}
+
+TEST_F(QueueStateTest, RetryPolicyFitsTheDiskBudget) {
+  EXPECT_FALSE((RetryPolicy{0, {}, 0, 0}).Valid());
+  EXPECT_FALSE((RetryPolicy{5, {}, 100, 0}).Valid());
+  EXPECT_FALSE((RetryPolicy{5, {kMaxRetryDelayMs + 1}, 0, 0}).Valid());
+  EXPECT_TRUE(FitsSnapshotBudget(nullopt, {5, {}, 1000, 100}, policy_.max_log_bytes));
+  EXPECT_FALSE(FitsSnapshotBudget(nullopt, {5, {}, 1000, 100000}, policy_.max_log_bytes));
+  Retry({5, {}, 1000, 100000});
+  QueueState state(policy_);
+  EXPECT_TRUE(absl::IsDataLoss(Catch(&state)));
 }
 
 }  // namespace

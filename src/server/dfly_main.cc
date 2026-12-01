@@ -113,6 +113,11 @@ ABSL_FLAG(uint32_t, stream_ack_receipt_ms, 0, "Retention time for Stream ACK rec
 ABSL_FLAG(uint32_t, stream_max_enqueue_receipts, 0, "Maximum retained Stream enqueue receipts.");
 ABSL_FLAG(uint32_t, stream_max_ack_receipts, 0,
           "Stream ACK receipts and live message reservations.");
+ABSL_FLAG(uint32_t, stream_max_attempts, 5, "Stream delivery attempts before a message fails.");
+ABSL_FLAG(std::vector<std::string>, stream_retry_backoff_ms, {},
+          "Stream redelivery delays by attempt in milliseconds; the last value repeats.");
+ABSL_FLAG(uint32_t, stream_failed_retention_ms, 0, "Retention time for Failed Stream messages.");
+ABSL_FLAG(uint32_t, stream_max_failed, 0, "Maximum retained Failed Stream messages.");
 #endif
 ABSL_DECLARE_FLAG(int32_t, port);
 ABSL_DECLARE_FLAG(uint32_t, memcached_port);
@@ -183,6 +188,22 @@ namespace dfly {
 bool ValidateClientTlsFlags();
 
 namespace {
+
+#ifdef DFLY_USE_STREAM
+std::optional<stream::RetryPolicy> StreamRetryPolicy() {
+  stream::RetryPolicy policy{GetFlag(FLAGS_stream_max_attempts),
+                             {},
+                             GetFlag(FLAGS_stream_failed_retention_ms),
+                             GetFlag(FLAGS_stream_max_failed)};
+  for (const auto& value : GetFlag(FLAGS_stream_retry_backoff_ms)) {
+    uint32_t ms;
+    if (!absl::SimpleAtoi(value, &ms))
+      return std::nullopt;
+    policy.backoff_ms.push_back(ms);
+  }
+  return policy;
+}
+#endif
 
 #if ABSL_HAVE_ADDRESS_SANITIZER
 // Increase stack size for all debug builds; tools like ASAN can require more than 50 KB.
@@ -390,6 +411,11 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
     if (!user.empty() && !DropPrivilegesToUser(user, dir))
       exit(1);
 #endif
+    auto retry = StreamRetryPolicy();
+    if (!retry) {
+      LOG(ERROR) << "Invalid --stream_retry_backoff_ms";
+      exit(1);
+    }
     auto status = stream::RunQueue(
         {dir.empty() ? "." : dir,
          GetFlag(FLAGS_raft_cluster_id),
@@ -407,7 +433,8 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
          GetFlag(FLAGS_stream_nats_listen),
          GetFlag(FLAGS_stream_nats_voters),
          {GetFlag(FLAGS_stream_enqueue_receipt_ms), GetFlag(FLAGS_stream_ack_receipt_ms),
-          GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)}},
+          GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)},
+         *retry},
         pool, acceptor);
     if (!status.ok()) {
       LOG(ERROR) << status;

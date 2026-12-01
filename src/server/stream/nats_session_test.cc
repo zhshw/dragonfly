@@ -4,7 +4,10 @@
 
 #include "server/stream/nats_session.h"
 
+#include <absl/strings/str_cat.h>
 #include <gtest/gtest.h>
+
+#include "server/stream/queue_state.h"
 
 namespace dfly::stream {
 namespace {
@@ -75,6 +78,33 @@ TEST(NatsSessionTest, FollowerAdvertisesVotersAndClosesAfterNotLeader) {
   auto pull = session.Complete({Op::kTake, {}, 1}, not_leader);
   EXPECT_TRUE(pull.close_after_output);
   EXPECT_TRUE(pull.output.empty());
+}
+
+TEST(NatsSessionTest, AckBodiesMapToSettleRequests) {
+  NatsSession session({{}, 1000, 8, {}, 3}, "secret");
+  session.Next(kConnect);
+  const string token(32, 'a');
+  auto ack = [&](string_view body) {
+    const string frame = absl::StrCat("PUB $JS.ACK._.DFLY.WORK.WORKERS.1.1.1.0.0.", token,
+                                      " _INBOX.x ", body.size(), "\r\n", body, "\r\n");
+    return session.Next(frame);
+  };
+  auto nak = ack("-NAK");
+  ASSERT_TRUE(nak.work);
+  EXPECT_EQ(nak.work->request.op, Op::kNack);
+  EXPECT_EQ(nak.work->request.nack_kind, 0);
+  auto delayed = ack("-NAK {\"delay\": 1500000}");
+  ASSERT_TRUE(delayed.work);
+  EXPECT_EQ(delayed.work->request.nack_kind, static_cast<uint8_t>(NackKind::kDelay));
+  EXPECT_EQ(delayed.work->request.delay_ms, 2);
+  auto progress = ack("+WPI");
+  ASSERT_TRUE(progress.work);
+  EXPECT_EQ(progress.work->request.op, Op::kTouch);
+  auto term = ack("+TERM");
+  ASSERT_TRUE(term.work);
+  EXPECT_EQ(term.work->request.nack_kind, static_cast<uint8_t>(NackKind::kTerminate));
+  EXPECT_FALSE(ack("+NXT").work);
+  EXPECT_FALSE(ack("-NAK {\"delay\": \"x\"}").work);
 }
 }  // namespace
 }  // namespace dfly::stream

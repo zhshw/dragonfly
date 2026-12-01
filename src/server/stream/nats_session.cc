@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <jsoncons/json.hpp>
 
+#include "server/stream/queue_state.h"
+
 namespace dfly::stream {
 namespace {
 using namespace std;
@@ -100,7 +102,8 @@ string ConsumerInfo(NatsConfig config) {
       "\"stream_name\":\"WORK\",\"name\":\"WORKERS\",\"config\":{\"durable_name\":\"WORKERS\","
       "\"deliver_policy\":\"all\",\"ack_policy\":\"explicit\",\"replay_policy\":\"instant\","
       "\"filter_subject\":\"work.tasks\",\"num_replicas\":3,\"max_ack_pending\":",
-      config.max_inflight, ",\"ack_wait\":", uint64_t(config.lease_ms) * 1000000, "}}");
+      config.max_inflight, ",\"max_deliver\":", config.max_deliver,
+      ",\"ack_wait\":", uint64_t(config.lease_ms) * 1000000, "}}");
 }
 
 string ApiError(int code, int err_code, string_view description) {
@@ -131,6 +134,35 @@ optional<string_view> MessageId(string_view headers) {
     headers.remove_prefix(end + 2);
   }
   return id;
+}
+
+// Maps a JetStream acknowledgement body onto a settle request. Returns false when unsupported.
+bool AckKind(string_view body, Request* request) {
+  if (body == "+ACK") {
+    request->op = Op::kAck;
+  } else if (body == "+WPI") {
+    request->op = Op::kTouch;
+  } else if (body == "+TERM" || body.starts_with("+TERM ")) {
+    request->op = Op::kNack;
+    request->nack_kind = static_cast<uint8_t>(NackKind::kTerminate);
+  } else if (body == "-NAK") {
+    request->op = Op::kNack;
+  } else if (body.starts_with("-NAK ")) {
+    auto object = ParseObject(body.substr(5));
+    auto delay = object ? Field(*object, "delay", int64_t{0}) : nullopt;
+    if (!delay)
+      return false;
+    request->op = Op::kNack;
+    if (*delay > 0) {
+      // Nanoseconds, rounded up to the millisecond and capped at the longest queue delay.
+      const uint64_t ms = (uint64_t(*delay) + 999999) / 1000000;
+      request->nack_kind = static_cast<uint8_t>(NackKind::kDelay);
+      request->delay_ms = uint32_t(min<uint64_t>(ms, kMaxRetryDelayMs));
+    }
+  } else {
+    return false;
+  }
+  return true;
 }
 
 bool PublishId(string_view value, Id* id) {
@@ -294,13 +326,13 @@ NatsSession::Action NatsSession::Publish(string_view subject, string_view inbox,
   } else if (subject.starts_with(kAckPrefix)) {
     string raw;
     auto tail = subject.substr(subject.rfind('.') + 1);
-    if (body != "+ACK" || tail.size() != 2 * Id{}.size() || !absl::HexStringToBytes(tail, &raw)) {
+    if (body.size() > kMaxControlLine || !AckKind(body, &request) ||
+        tail.size() != 2 * Id{}.size() || !absl::HexStringToBytes(tail, &raw)) {
       action.output = Deliver(inbox, {}, {}, kNoResponders);
       return action;
     }
     Id token;
     copy(raw.begin(), raw.end(), token.begin());
-    request.op = Op::kAck;
     request.count = 1;
     request.tokens.push_back(token);
   } else {
@@ -369,7 +401,7 @@ NatsSession::Completion NatsSession::Complete(const Reply& request, string_view 
 string NatsSession::Respond(const Reply& request, bool success, uint16_t code, Reader* reader) {
   if (request.inbox.empty())
     return {};
-  if (request.op == Op::kAck) {
+  if (request.op == Op::kAck || request.op == Op::kNack || request.op == Op::kTouch) {
     uint16_t count, item;
     if (success && reader->Number(&count) && count == 1 && reader->Number(&item) && item == 0)
       return Deliver(request.inbox);

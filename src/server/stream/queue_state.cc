@@ -6,6 +6,7 @@
 
 #include <openssl/sha.h>
 
+#include <algorithm>
 #include <limits>
 
 #include "server/cluster/raft/log/partition_log.h"
@@ -22,7 +23,7 @@ bool ReceiptPolicy::Valid() const {
 }
 
 bool ReceiptPolicy::FitsBudget(uint64_t disk_bytes) const {
-  return Valid() && 2 * SnapshotBudget() + kLogHeadroom < disk_bytes;
+  return Valid() && FitsSnapshotBudget(*this, RetryPolicy{}, disk_bytes);
 }
 
 uint64_t ReceiptPolicy::SnapshotBudget() const {
@@ -40,6 +41,53 @@ void ReceiptPolicy::Encode(string* output) const {
 bool ReceiptPolicy::Decode(Reader* input, ReceiptPolicy* policy) {
   return input->Number(&policy->enqueue_ms) && input->Number(&policy->ack_ms) &&
          input->Number(&policy->max_enqueue) && input->Number(&policy->max_ack) && policy->Valid();
+}
+
+bool RetryPolicy::Valid() const {
+  return max_attempts >= 1 && max_attempts <= kMaxRetryAttempts &&
+         backoff_ms.size() <= kMaxBackoffSteps &&
+         ranges::all_of(backoff_ms, [](uint32_t ms) { return ms <= kMaxRetryDelayMs; }) &&
+         (failed_ms == 0) == (max_failed == 0);
+}
+
+uint32_t RetryPolicy::Backoff(uint32_t attempt) const {
+  if (backoff_ms.empty())
+    return 0;
+  return backoff_ms[min<size_t>(max<uint32_t>(attempt, 1) - 1, backoff_ms.size() - 1)];
+}
+
+uint64_t RetryPolicy::SnapshotBudget() const {
+  // Covers one encoded Failed entry per retained message, plus the policy itself.
+  return uint64_t(max_failed) * 80 + 4 * kMaxBackoffSteps + 64;
+}
+
+void RetryPolicy::Encode(string* output) const {
+  Put(max_attempts, output);
+  Put<uint8_t>(backoff_ms.size(), output);
+  for (uint32_t ms : backoff_ms)
+    Put(ms, output);
+  Put(failed_ms, output);
+  Put(max_failed, output);
+}
+
+bool RetryPolicy::Decode(Reader* input, RetryPolicy* policy) {
+  uint8_t steps;
+  if (!input->Number(&policy->max_attempts) || !input->Number(&steps) || steps > kMaxBackoffSteps)
+    return false;
+  policy->backoff_ms.resize(steps);
+  for (auto& ms : policy->backoff_ms) {
+    if (!input->Number(&ms))
+      return false;
+  }
+  return input->Number(&policy->failed_ms) && input->Number(&policy->max_failed) && policy->Valid();
+}
+
+bool FitsSnapshotBudget(const optional<ReceiptPolicy>& receipts, const RetryPolicy& retry,
+                        uint64_t disk_bytes) {
+  if ((receipts && !receipts->Valid()) || !retry.Valid())
+    return false;
+  const uint64_t tables = (receipts ? receipts->SnapshotBudget() : 0) + retry.SnapshotBudget();
+  return 2 * tables + kLogHeadroom < disk_bytes;
 }
 
 uint64_t ReceiptClock::Observe(int32_t epoch, uint64_t committed, TimePoint now) {
@@ -89,8 +137,54 @@ string QueueState::Initialization() const {
 }
 
 int64_t QueueState::ProtectedOffset() const {
-  // Assignments of sequence and offset both follow the append order.
-  return messages.empty() ? applied : messages.begin()->second.offset;
+  // Assignments of sequence and offset both follow the append order. Retained Failed
+  // bodies also pin their batches.
+  int64_t offset = messages.empty() ? applied : messages.begin()->second.offset;
+  return failed_offsets_.empty() ? offset : min(offset, *failed_offsets_.begin());
+}
+
+void QueueState::RebuildFailedIndex() {
+  failed_offsets_.clear();
+  for (const auto& [position, entry] : failed)
+    failed_offsets_.insert(entry.message.offset);
+}
+
+optional<uint64_t> QueueState::NextFailedExpiry() const {
+  if (failed.empty() || !retry.failed_ms)
+    return nullopt;
+  const uint64_t start = failed.begin()->second.failed_at;
+  return start + min<uint64_t>(retry.failed_ms, UINT64_MAX - start);
+}
+
+void QueueState::TrimFailed(size_t limit) {
+  while (failed.size() > limit) {
+    failed_offsets_.erase(failed_offsets_.find(failed.begin()->second.message.offset));
+    failed.erase(failed.begin());
+  }
+}
+
+void QueueState::Return(map<uint64_t, Message>::iterator it, uint64_t now, FailReason limit,
+                        NackKind kind, uint32_t delay_ms) {
+  auto& message = it->second;
+  message.expires_at = 0;
+  const bool exhausted = kind == NackKind::kTerminate || message.attempt >= retry.max_attempts;
+  if (!exhausted) {
+    const uint64_t delay = kind == NackKind::kDelay ? delay_ms : retry.Backoff(message.attempt);
+    if (delay == 0) {
+      ready.insert(it->first);
+    } else {
+      message.available_at = now + min<uint64_t>(delay, UINT64_MAX - now);
+      delayed.emplace(message.available_at, it->first);
+    }
+    return;
+  }
+  if (retry.Retains()) {
+    const auto reason = kind == NackKind::kTerminate ? FailReason::kTerminated : limit;
+    failed.emplace(next_failed++, FailedMessage{it->first, message, reason, now});
+    failed_offsets_.insert(message.offset);
+    TrimFailed(retry.max_failed);
+  }
+  messages.erase(it);
 }
 
 bool QueueState::Recovered() const {
@@ -218,6 +312,34 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
     case Record::kExpire:
       valid = FinishLease(type, &input);
       break;
+    case Record::kNack:
+      valid = ApplyNack(&input);
+      break;
+    case Record::kTouch:
+      valid = ApplyTouch(&input);
+      break;
+    case Record::kRetryPolicy: {
+      RetryPolicy configured;
+      valid = !retry_configured && RetryPolicy::Decode(&input, &configured) &&
+              FitsSnapshotBudget(receipt_policy, configured, policy.max_log_bytes);
+      if (valid) {
+        retry = std::move(configured);
+        retry_configured = true;
+        TrimFailed(retry.max_failed);
+      }
+      break;
+    }
+    case Record::kPruneFailed: {
+      uint64_t time;
+      valid = input.Number(&time);
+      if (valid) {
+        lease_time = max(lease_time, time);
+        while (retry.failed_ms && !failed.empty() &&
+               time - min(time, failed.begin()->second.failed_at) >= retry.failed_ms)
+          TrimFailed(failed.size() - 1);
+      }
+      break;
+    }
     case Record::kTrimPrefix: {
       uint64_t cut;
       valid = input.Number(&cut) && cut > uint64_t(trim_cut) && cut <= uint64_t(offset) &&
@@ -231,7 +353,7 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
     case Record::kReceiptPolicy: {
       ReceiptPolicy configured;
       valid = !receipt_policy && ReceiptPolicy::Decode(&input, &configured) &&
-              configured.FitsBudget(policy.max_log_bytes);
+              FitsSnapshotBudget(configured, retry, policy.max_log_bytes);
       if (valid) {
         receipt_policy = configured;
         RebuildReceiptIndex();
@@ -285,17 +407,27 @@ bool QueueState::ApplyLease(Reader* input) {
       count > numeric_limits<uint64_t>::max() - next_delivery) {
     return false;
   }
+  // The lease was issued at this lease clock time. Delayed messages due by then qualify.
+  const uint64_t issued = expires_at - min<uint64_t>(expires_at, policy.lease_ms);
   for (uint16_t i = 0; i < count; ++i) {
     uint64_t sequence;
     Id token;
-    if (!input->Number(&sequence) || !input->Identifier(&token) || !ready.erase(sequence) ||
-        acknowledged.contains(token) || !leased.emplace(token, sequence).second) {
+    if (!input->Number(&sequence) || !input->Identifier(&token) || acknowledged.contains(token))
+      return false;
+    auto message_it = messages.find(sequence);
+    if (message_it == messages.end())
+      return false;
+    auto& message = message_it->second;
+    if (!ready.erase(sequence) && (!message.available_at || message.available_at > issued ||
+                                   !delayed.erase({message.available_at, sequence}))) {
       return false;
     }
-    auto& message = messages.at(sequence);
+    if (!leased.emplace(token, sequence).second)
+      return false;
+    message.available_at = 0;
     ++message.attempt;
     message.expires_at = expires_at;
-    lease_time = max(lease_time, expires_at - min<uint64_t>(expires_at, policy.lease_ms));
+    lease_time = max(lease_time, issued);
     expirations.emplace(expires_at, token);
     ++next_delivery;
   }
@@ -317,23 +449,72 @@ bool QueueState::FinishLease(Record type, Reader* input) {
     auto lease = leased.find(token);
     if (lease == leased.end())
       return false;
-    uint64_t sequence = lease->second;
-    auto& message = messages.at(sequence);
-    if (type == Record::kExpire && message.expires_at > now_ms)
+    auto message = messages.find(lease->second);
+    if (type == Record::kExpire && message->second.expires_at > now_ms)
       return false;
-    expirations.erase({message.expires_at, token});
+    expirations.erase({message->second.expires_at, token});
     leased.erase(lease);
     if (type == Record::kAck) {
       acknowledged.emplace(token, receipt_time);
       if (receipt_policy)
         ack_times_.emplace(receipt_time, token);
-    }
-    if (type == Record::kAck || message.attempt >= kMaxAttempts) {
-      messages.erase(sequence);
+      messages.erase(message);
     } else {
-      message.expires_at = 0;
-      ready.insert(sequence);
+      Return(message, now_ms, FailReason::kExpired);
     }
+  }
+  return true;
+}
+
+bool QueueState::ApplyNack(Reader* input) {
+  uint64_t now_ms;
+  uint8_t kind;
+  uint32_t delay_ms;
+  uint16_t count;
+  if (!input->Number(&now_ms) || !input->Number(&kind) ||
+      kind > static_cast<uint8_t>(NackKind::kTerminate) || !input->Number(&delay_ms) ||
+      delay_ms > kMaxRetryDelayMs ||
+      (static_cast<NackKind>(kind) != NackKind::kDelay && delay_ms != 0) ||
+      !input->Number(&count) || count == 0 || count > kMaxBatch) {
+    return false;
+  }
+  lease_time = max(lease_time, now_ms);
+  for (uint16_t i = 0; i < count; ++i) {
+    Id token;
+    if (!input->Identifier(&token))
+      return false;
+    auto lease = leased.find(token);
+    if (lease == leased.end())
+      return false;
+    auto message = messages.find(lease->second);
+    expirations.erase({message->second.expires_at, token});
+    leased.erase(lease);
+    Return(message, now_ms, FailReason::kNack, static_cast<NackKind>(kind), delay_ms);
+  }
+  return true;
+}
+
+bool QueueState::ApplyTouch(Reader* input) {
+  uint64_t expires_at;
+  uint16_t count;
+  if (!input->Number(&expires_at) || expires_at == 0 || !input->Number(&count) || count == 0 ||
+      count > kMaxBatch) {
+    return false;
+  }
+  lease_time = max(lease_time, expires_at - min<uint64_t>(expires_at, policy.lease_ms));
+  for (uint16_t i = 0; i < count; ++i) {
+    Id token;
+    if (!input->Identifier(&token))
+      return false;
+    auto lease = leased.find(token);
+    if (lease == leased.end())
+      return false;
+
+    // Progress extends the current attempt. A deadline never moves backwards.
+    auto& message = messages.at(lease->second);
+    expirations.erase({message.expires_at, token});
+    message.expires_at = max(message.expires_at, expires_at);
+    expirations.emplace(message.expires_at, token);
   }
   return true;
 }

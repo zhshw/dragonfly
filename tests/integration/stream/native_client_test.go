@@ -19,6 +19,8 @@ const (
 	enqueueOp
 	takeOp
 	ackOp
+	nackOp
+	failedOp
 )
 
 const (
@@ -29,6 +31,8 @@ const (
 	outcomeUnknown      = 9
 	idempotencyConflict = 10
 	staleToken          = 11
+	tokenAlreadySettled = 12
+	outOfRange          = 13
 	responseTooSmall    = 14
 	maxFrame            = 4 << 20
 )

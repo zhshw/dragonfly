@@ -44,10 +44,11 @@ constexpr uint64_t kRecordOverhead = 24;
 
 // Reserve enough for one Lease and one terminal operation per remaining attempt, including
 // record batch framing when those operations cannot be batched.
-constexpr uint64_t kControlBytesPerMessage = kMaxAttempts * 2 * 160;
+constexpr uint64_t kControlBytesPerAttempt = 2 * 160;
 constexpr size_t kSnapshotReplayBytes = 1 << 20;
 constexpr uint32_t kDeliveryFields = 8 + 16 + 4 + 8 + 4;
 constexpr uint32_t kNatsDeliveryFields = 3 * sizeof(uint64_t);
+constexpr uint32_t kFailedFields = 8 + 8 + 1 + 4 + 4;
 using TimePoint = steady_clock::time_point;
 
 uint64_t WallMs() {
@@ -116,13 +117,21 @@ struct Delivery {
   Message message;
   string body;
   size_t received = 0;
+
+  // FAILED reads only: failure position and reason.
+  uint64_t position = 0;
+  FailReason reason{};
 };
 
+// Body reads for a TAKE, or for a FAILED page when `failed` is set. A FAILED page replies
+// once the bodies are read and appends no record.
 struct Take {
   int32_t term;
   uint64_t generation;
   ClientRequest client;
   vector<Delivery> deliveries;
+  bool failed = false;
+  uint64_t next_position = 0;
   size_t read_index = 0;
   bool read_pending = false;
   bool read_error = false;
@@ -130,10 +139,11 @@ struct Take {
 
 class Queue {
  public:
-  Queue(QueuePolicy policy, ReceiptPolicy receipts, string cluster_id,
+  Queue(QueuePolicy policy, ReceiptPolicy receipts, optional<RetryPolicy> retry, string cluster_id,
         raft::VoterConnections addresses)
       : state_(policy),
         configured_receipts_(receipts),
+        configured_retry_(std::move(retry)),
         cluster_id_(std::move(cluster_id)),
         addresses_(std::move(addresses)) {
   }
@@ -191,8 +201,11 @@ class Queue {
   void Propose(RaftGroup::State state, string value);
   Admission PlanEnqueue(RaftGroup::State state, ClientRequest* client, uint64_t receipt_now,
                         Plan* plan);
-  Admission PlanAck(ClientRequest* client, uint64_t receipt_now, Plan* plan);
-  void StartTake(RaftGroup::State state, ClientRequest client);
+  Admission PlanSettle(ClientRequest* client, uint64_t receipt_now, uint64_t lease_now, Plan* plan);
+  bool Deliverable(uint64_t lease_now) const;
+  void StartTake(RaftGroup::State state, ClientRequest client, uint64_t lease_now);
+  void StartFailed(RaftGroup::State state, ClientRequest client);
+  void ReplyFailed();
   bool ReadTake(RaftGroup::State state, bool leader);
   void PlanLease(Plan* plan, uint64_t lease_now);
   void Expire(RaftGroup::State state, uint64_t now_ms);
@@ -202,6 +215,7 @@ class Queue {
 
   QueueState state_;
   const ReceiptPolicy configured_receipts_;
+  const optional<RetryPolicy> configured_retry_;
   ReceiptClock receipt_clock_;
   ReceiptClock lease_clock_;
   const string cluster_id_;
@@ -356,7 +370,7 @@ string Queue::Info(RaftGroup::State state, bool ready) {
   Put(kMaxMessage, &reply);
   Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
   Put<uint64_t>(kCommitTimeout.count() * 1000, &reply);
-  Put<uint64_t>(state_.Recovered() ? state_.ready.size() : 0, &reply);
+  Put<uint64_t>(state_.Recovered() ? state_.ReadyCount() : 0, &reply);
   Put<uint64_t>(state_.Recovered() ? state_.leased.size() : 0, &reply);
   auto bytes = ready && !state.log.IoPending() && state.log.End().end_offset == state_.applied
                    ? StorageBytes(state.log)
@@ -431,15 +445,16 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   }
   if (!plan->Fits(value.size()))
     return Admission::kDeferred;
-  uint64_t reserved =
-      (state_.messages.size() + plan->messages + request.count) * kControlBytesPerMessage;
+  uint64_t reserved = (state_.messages.size() + plan->messages + request.count) *
+                      state_.retry.max_attempts * kControlBytesPerAttempt;
   auto used = StorageBytes(raft_state.log);
   if (!used.ok()) {
     client->reply(ErrorPayload(Code::kUnavailable, "Queue storage usage unavailable"));
     return Admission::kReplied;
   }
   const auto budget = state_.policy.max_log_bytes;
-  uint64_t scratch = state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0;
+  uint64_t scratch = (state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0) +
+                     state_.retry.SnapshotBudget();
   const uint64_t bytes = plan->bytes + value.size() + kRecordOverhead;
   if (*used > budget || bytes + reserved + kLogHeadroom + scratch > budget - *used) {
     client->reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
@@ -454,34 +469,53 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   return Admission::kAdded;
 }
 
-Queue::Admission Queue::PlanAck(ClientRequest* client, uint64_t receipt_now, Plan* plan) {
+Queue::Admission Queue::PlanSettle(ClientRequest* client, uint64_t receipt_now, uint64_t lease_now,
+                                   Plan* plan) {
   const auto& request = client->request;
 
-  // A token may finish only once per batch. Later ACKs see the applied result.
+  // A token may finish only once per batch. Later requests see the applied result.
   if (plan->closed ||
       ranges::any_of(request.tokens, [&](const Id& token) { return plan->tokens.contains(token); }))
     return Admission::kDeferred;
   string response = StatusPayload(Code::kOk);
   Put(request.count, &response);
+  const uint64_t touch_until = lease_now + state_.policy.lease_ms;
   set<Id> active;
   for (const auto& token : request.tokens) {
-    bool pending = state_.leased.contains(token);
-    if (pending)
-      active.insert(token);
-    Put<uint16_t>(
-        static_cast<uint16_t>(pending || state_.acknowledged.contains(token) ? Code::kOk
-                                                                             : Code::kStaleToken),
-        &response);
+    auto lease = state_.leased.find(token);
+    Code code = Code::kStaleToken;
+    if (lease != state_.leased.end()) {
+      code = Code::kOk;
+
+      // Progress that moves a deadline by less than a tenth of the lease is not recorded.
+      const auto expires_at = state_.messages.at(lease->second).expires_at;
+      if (request.op != Op::kTouch || touch_until >= expires_at + state_.policy.lease_ms / 10)
+        active.insert(token);
+    } else if (state_.acknowledged.contains(token)) {
+      code = request.op == Op::kAck ? Code::kOk : Code::kTokenAlreadySettled;
+    }
+    Put<uint16_t>(static_cast<uint16_t>(code), &response);
   }
   if (active.empty()) {
     client->reply(std::move(response));
     return Admission::kReplied;
   }
-  auto value = RecordValue(Record::kAck);
+  string value;
+  if (request.op == Op::kAck) {
+    value = RecordValue(Record::kAck);
+  } else if (request.op == Op::kNack) {
+    value = RecordValue(Record::kNack);
+    Put(lease_now, &value);
+    Put(request.nack_kind, &value);
+    Put(request.delay_ms, &value);
+  } else {
+    value = RecordValue(Record::kTouch);
+    Put(touch_until, &value);
+  }
   Put<uint16_t>(active.size(), &value);
   for (const auto& token : active)
     PutId(token, &value);
-  if (state_.receipt_policy)
+  if (request.op == Op::kAck && state_.receipt_policy)
     Put(receipt_now, &value);
   if (!plan->Fits(value.size()))
     return Admission::kDeferred;
@@ -505,16 +539,32 @@ void Queue::Expire(RaftGroup::State raft_state, uint64_t now_ms) {
   Propose(raft_state, std::move(value));
 }
 
-void Queue::StartTake(RaftGroup::State state, ClientRequest client) {
+bool Queue::Deliverable(uint64_t lease_now) const {
+  return !state_.ready.empty() ||
+         (!state_.delayed.empty() && state_.delayed.begin()->first <= lease_now);
+}
+
+void Queue::StartTake(RaftGroup::State state, ClientRequest client, uint64_t lease_now) {
   size_t count =
       min<size_t>(client.request.count, state_.policy.max_inflight - state_.leased.size());
   uint32_t size = 4;
   const uint32_t fields =
       kDeliveryFields + (client.request.nats_metadata ? kNatsDeliveryFields : 0);
-  vector<Delivery> deliveries;
-  for (uint64_t sequence : state_.ready) {
-    if (deliveries.size() == count)
+
+  // Redeliveries whose delay has passed go first, then Ready messages in sequence order.
+  vector<uint64_t> candidates;
+  for (auto [available_at, sequence] : state_.delayed) {
+    if (available_at > lease_now || candidates.size() == count)
       break;
+    candidates.push_back(sequence);
+  }
+  for (uint64_t sequence : state_.ready) {
+    if (candidates.size() == count)
+      break;
+    candidates.push_back(sequence);
+  }
+  vector<Delivery> deliveries;
+  for (uint64_t sequence : candidates) {
     const auto& message = state_.messages.at(sequence);
     uint32_t required = size + fields + message.length;
     if (required > client.request.max_response_bytes) {
@@ -538,6 +588,57 @@ void Queue::StartTake(RaftGroup::State state, ClientRequest client) {
   }
   take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
                      std::move(client), std::move(deliveries)});
+}
+
+void Queue::StartFailed(RaftGroup::State state, ClientRequest client) {
+  const auto& request = client.request;
+  const uint64_t first = state_.FailedStart();
+  const uint64_t from = request.from == 0 ? first : request.from;
+  if (from < first) {
+    auto reply = ErrorPayload(Code::kOutOfRange, "Failed messages before this position expired");
+    Put(first, &reply);
+    client.reply(std::move(reply));
+    return;
+  }
+  uint32_t size = 2 + 8 + 2;
+  vector<Delivery> deliveries;
+  uint64_t next = min(from, state_.next_failed);
+  for (auto it = state_.failed.lower_bound(from);
+       it != state_.failed.end() && deliveries.size() < request.count; ++it) {
+    const auto& entry = it->second;
+    uint32_t required = size + kFailedFields + entry.message.length;
+    if (required > request.max_response_bytes) {
+      if (deliveries.empty()) {
+        auto reply = ErrorPayload(Code::kResponseTooSmall, "Failed message exceeds budget");
+        Put(required, &reply);
+        client.reply(std::move(reply));
+        return;
+      }
+      break;
+    }
+    size = required;
+    deliveries.push_back({entry.sequence, Id{}, entry.message, string(entry.message.length, '\0'),
+                          0, it->first, entry.reason});
+    next = it->first + 1;
+  }
+  take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
+                     std::move(client), std::move(deliveries), true, next});
+}
+
+void Queue::ReplyFailed() {
+  auto& take = *take_;
+  auto reply = StatusPayload(Code::kOk);
+  Put(take.next_position, &reply);
+  Put<uint16_t>(take.deliveries.size(), &reply);
+  for (const auto& delivery : take.deliveries) {
+    Put(delivery.position, &reply);
+    Put(delivery.sequence, &reply);
+    Put(static_cast<uint8_t>(delivery.reason), &reply);
+    Put(delivery.message.attempt, &reply);
+    PutBlob(delivery.body, &reply);
+  }
+  take.client.reply(std::move(reply));
+  take_.reset();
 }
 
 // Returns true once every body has been read. Reads use only committed bytes, so they can
@@ -613,7 +714,7 @@ void Queue::PlanLease(Plan* plan, uint64_t lease_now) {
     if (take.client.request.nats_metadata) {
       Put(delivery_sequence++, &reply);
       Put(delivery.message.enqueued_ms, &reply);
-      Put<uint64_t>(state_.ready.size() - count, &reply);
+      Put<uint64_t>(state_.ReadyCount() - count, &reply);
     }
   }
   plan->lease = true;
@@ -654,12 +755,15 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       wake_at(*compact_retry_);
   }
   const bool activate_receipts = configured_receipts_.Valid() && !state_.receipt_policy;
-  const bool ready = leader && applied && state_.Recovered() && !activate_receipts;
+  const bool activate_retry = configured_retry_ && !state_.retry_configured;
+  const bool ready =
+      leader && applied && state_.Recovered() && !activate_receipts && !activate_retry;
   const uint64_t receipt_now =
       ready && state_.receipt_policy
           ? receipt_clock_.Observe(election.election.epoch, state_.receipt_time, now)
           : state_.receipt_time;
   const auto receipt_expiry = state_.NextReceiptExpiry();
+  const auto failed_expiry = state_.NextFailedExpiry();
 
   // Lease deadlines use the replicated clock, so wall-clock steps and skew between leaders
   // cannot expire a lease early or delay its redelivery.
@@ -692,8 +796,11 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   };
 
   // Body reads use committed bytes and continue while a batch is in flight.
-  if (take_)
-    ReadTake(raft_state, leader);
+  auto read = [&] {
+    if (take_ && ReadTake(raft_state, leader) && take_->failed)
+      ReplyFailed();
+  };
+  read();
 
   bool maintenance = false;
   if (can_append()) {
@@ -704,12 +811,20 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       auto policy = RecordValue(Record::kReceiptPolicy);
       configured_receipts_.Encode(&policy);
       Propose(raft_state, std::move(policy));
+    } else if (activate_retry) {
+      auto policy = RecordValue(Record::kRetryPolicy);
+      configured_retry_->Encode(&policy);
+      Propose(raft_state, std::move(policy));
     } else if (ready && !state_.expirations.empty() &&
                state_.expirations.begin()->first <= lease_now) {
       Expire(raft_state, lease_now);
     } else if (receipt_expiry && *receipt_expiry <= receipt_now) {
       auto prune = RecordValue(Record::kPruneReceipts);
       Put(receipt_now, &prune);
+      Propose(raft_state, std::move(prune));
+    } else if (ready && failed_expiry && *failed_expiry <= lease_now) {
+      auto prune = RecordValue(Record::kPruneFailed);
+      Put(lease_now, &prune);
       Propose(raft_state, std::move(prune));
     } else {
       maintenance = false;
@@ -730,7 +845,7 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   Plan plan;
   plan.next_sequence = state_.next_sequence;
   auto plan_lease = [&] {
-    if (writable && take_ && !plan.lease && ReadTake(raft_state, leader) &&
+    if (writable && take_ && !take_->failed && !plan.lease && ReadTake(raft_state, leader) &&
         plan.Fits(12 + take_->deliveries.size() * 24))
       PlanLease(&plan, lease_now);
   };
@@ -756,13 +871,12 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     }
     if (!reply && request.op == Op::kTake) {
       // A Lease in flight is not yet applied, so its messages still appear Ready.
-      if (!take_ && (!pending_ || !pending_->lease) && !plan.lease && !state_.ready.empty() &&
+      if (!take_ && (!pending_ || !pending_->lease) && !plan.lease && Deliverable(lease_now) &&
           state_.leased.size() < state_.policy.max_inflight) {
         auto candidate = std::move(client);
         it = waiting_.erase(it);
-        StartTake(raft_state, std::move(candidate));
-        if (take_)
-          ReadTake(raft_state, leader);
+        StartTake(raft_state, std::move(candidate), lease_now);
+        read();
         plan_lease();
         continue;
       }
@@ -770,10 +884,19 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
         reply = StatusPayload(Code::kOk);
         Put<uint16_t>(0, &*reply);
       }
+    } else if (!reply && request.op == Op::kFailed) {
+      // A page is read from the applied state of the current leader and appends no record.
+      if (!take_) {
+        auto candidate = std::move(client);
+        it = waiting_.erase(it);
+        StartFailed(raft_state, std::move(candidate));
+        read();
+        continue;
+      }
     } else if (!reply && writable) {
       auto admission = request.op == Op::kEnqueue
                            ? PlanEnqueue(raft_state, &client, receipt_now, &plan)
-                           : PlanAck(&client, receipt_now, &plan);
+                           : PlanSettle(&client, receipt_now, lease_now, &plan);
       if (admission != Admission::kDeferred) {
         it = waiting_.erase(it);
         continue;
@@ -797,11 +920,19 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     uint64_t delay = *receipt_expiry > receipt_now ? *receipt_expiry - receipt_now : 1;
     wake_at(now + milliseconds(delay));
   }
-  if (leader && !state_.expirations.empty() && !pending_) {
-    uint64_t expiry = state_.expirations.begin()->first;
-    uint64_t delay = expiry > lease_now ? expiry - lease_now : 1;
+  auto wake_lease = [&](uint64_t at) {
+    uint64_t delay = at > lease_now ? at - lease_now : 1;
     wake_at(now + milliseconds(min<uint64_t>(delay, 500)));
-  }
+  };
+  if (leader && !state_.expirations.empty() && !pending_)
+    wake_lease(state_.expirations.begin()->first);
+  if (leader && failed_expiry && !pending_)
+    wake_lease(*failed_expiry);
+
+  // A waiting TAKE wakes when the first delayed redelivery becomes due.
+  if (leader && !state_.delayed.empty() &&
+      ranges::any_of(waiting_, [](const auto& c) { return c.request.op == Op::kTake; }))
+    wake_lease(state_.delayed.begin()->first);
   return next;
 }
 
@@ -879,16 +1010,26 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
                             options.max_log_bytes};
   if (options.receipts != ReceiptPolicy{} && !options.receipts.FitsBudget(policy.max_log_bytes))
     return absl::InvalidArgumentError("Receipt windows and caps must fit the queue disk budget");
-  Queue queue(policy, options.receipts, options.cluster_id, std::move(*addresses));
+  optional<RetryPolicy> retry;
+  if (options.retry != RetryPolicy{}) {
+    auto receipts = options.receipts.Valid() ? optional<ReceiptPolicy>(options.receipts) : nullopt;
+    if (!FitsSnapshotBudget(receipts, options.retry, policy.max_log_bytes))
+      return absl::InvalidArgumentError(
+          "Retry attempts, delays and Failed retention are invalid or exceed the disk budget");
+    retry = options.retry;
+  }
+  const uint32_t max_deliver = options.retry.max_attempts;
+  Queue queue(policy, options.receipts, std::move(retry), options.cluster_id,
+              std::move(*addresses));
   auto submit = [&](auto request, auto closed, auto reply) {
     return queue.Submit(std::move(request), std::move(closed), std::move(reply));
   };
   Listener stream(options.credential, submit);
   optional<Listener> nats;
   if (nats_address)
-    nats.emplace(
-        std::move(options.credential), submit,
-        NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight, std::move(nats_urls)});
+    nats.emplace(std::move(options.credential), submit,
+                 NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight,
+                            std::move(nats_urls), max_deliver});
   auto opened = RaftGroup::Open(
       options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters, false,
       [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); },

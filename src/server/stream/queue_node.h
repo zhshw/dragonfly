@@ -36,6 +36,9 @@ struct QueueOptions {
   std::string nats_listen;
   std::string nats_voters;
   ReceiptPolicy receipts;
+
+  // Applied once with a RetryPolicy record when it differs from the default.
+  RetryPolicy retry;
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);

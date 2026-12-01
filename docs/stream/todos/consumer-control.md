@@ -1,5 +1,7 @@
 # 消费控制
 
+> **状态：已完成。** 验收见 [consumer_test.go](../../../tests/integration/stream/consumer_test.go) 和 [queue_state_test.cc](../../../src/server/stream/queue_state_test.cc)。
+
 补齐 [design.md](../design.md#消费状态机) 里定义但还没实现的 NACK、Failed 终态和可配置的重试策略，并接通 NATS 的对应回执。
 
 ## 现状
@@ -12,12 +14,21 @@
 
 ## 清单
 
-- [ ] **`Nack` 记录。** 校验当前 token，记录 NACK 时刻，按尝试次数进入 Ready 或 Failed。NACK 释放 in-flight 名额。同一 token 的 ACK 和 NACK 以先提交者为准，后到的返回已确定的结果。
-- [ ] **重投延迟。** 重回 Ready 的消息带可用时刻，`Lease` 跳过尚未到期的消息。延迟按尝试次数退避（例如 1 s、5 s、30 s），时间用已有的复制租约时钟，避免墙钟偏差。
-- [ ] **Failed 终态。** 达到上限的消息不再删除，转入 Failed 并记录原因（1 NACK 达上限，2 租约到期达上限）。Failed 正文受保留时长和条数上限约束，到期后提交清理记录。回收边界把 Failed 视为受保护正文。快照保存 Failed 索引。
-- [ ] **`FAILED` 读取。** 按 [protocol.md](../protocol.md) 实现分页读取，起始序号包含式，返回下一页游标。早于保留起点返回 `OUT_OF_RANGE`。
-- [ ] **重试策略可配置。** `--stream_max_attempts`、`--stream_retry_backoff_ms` 和 Failed 保留参数写进策略记录。旧日志按 5 次、无延迟、不保留 Failed 回放。
-- [ ] **NATS 回执。** `-NAK` 走 NACK，`-NAK {"delay":...}` 带延迟。`+WPI` 延长当前租约，作为新的 `Lease` 期限记录，不增加尝试次数。`+TERM` 直接进入 Failed。`AckSync` 对每种回执都返回结果。
+- [x] **`Nack` 记录。** 校验当前 token，记录 NACK 时刻，按尝试次数进入 Ready 或 Failed。NACK 释放 in-flight 名额。同一 token 的 ACK 和 NACK 以先提交者为准，后到的返回已确定的结果。
+- [x] **重投延迟。** 重回 Ready 的消息带可用时刻，`Lease` 跳过尚未到期的消息。延迟按尝试次数退避（例如 1 s、5 s、30 s），时间用已有的复制租约时钟，避免墙钟偏差。
+- [x] **Failed 终态。** 达到上限的消息不再删除，转入 Failed 并记录原因（1 NACK 达上限，2 租约到期达上限）。Failed 正文受保留时长和条数上限约束，到期后提交清理记录。回收边界把 Failed 视为受保护正文。快照保存 Failed 索引。
+- [x] **`FAILED` 读取。** 按 [protocol.md](../protocol.md) 实现分页读取，起始序号包含式，返回下一页游标。早于保留起点返回 `OUT_OF_RANGE`。
+- [x] **重试策略可配置。** `--stream_max_attempts`、`--stream_retry_backoff_ms` 和 Failed 保留参数写进策略记录。旧日志按 5 次、无延迟、不保留 Failed 回放。
+- [x] **NATS 回执。** `-NAK` 走 NACK，`-NAK {"delay":...}` 带延迟。`+WPI` 延长当前租约，作为新的 `Lease` 期限记录，不增加尝试次数。`+TERM` 直接进入 Failed。`AckSync` 对每种回执都返回结果。
+
+## 实现结果
+
+- 新增记录 `Nack`、`Touch`、`RetryPolicy`、`PruneFailed`。`Touch` 承载 `+WPI`，只延长当前租约，延长不足租约 1/10 时不写记录。
+- 参数：`--stream_max_attempts`（默认 5，上限 100）、`--stream_retry_backoff_ms`（逗号分隔，最后一项重复）、`--stream_failed_retention_ms`、`--stream_max_failed`。与默认值不同时才写入 `RetryPolicy`，旧日志按 5 次、无延迟、不保留 Failed 回放。
+- Failed 原因：1 NACK 达上限，2 租约到期达上限，3 `+TERM`。保留上限为 0 时，达到上限的消息直接删除。
+- 快照格式 `DFQS\x03` 带重试策略、租约时钟、延迟时刻和 Failed 列表。未配置且没有延迟或 Failed 时仍写旧格式。
+- `FAILED` 应答为 `u64 next, list<(u64 position, u64 sequence, u8 reason, u32 attempt, bytes32 body)>`，按失败位置分页，`from=0` 从最早一条开始。
+- 对已 ACK 的 token 发 NACK 返回 `TOKEN_ALREADY_SETTLED`。
 
 ## 验收
 
