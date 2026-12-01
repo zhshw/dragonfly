@@ -11,6 +11,7 @@
 | [源码调研](research.md) | Dragonfly、Kafka、Redpanda、NATS JetStream 的源码对照和架构选择 |
 | [高可用设计](ha.md) | 对照 Go JetStream 的发布确认、消费换主、快照追赶与成员变更 |
 | [分区与客户端语义](design.md) | Raft 组、幂等、租约、重投和背压 |
+| [分区路由](partitioning.md) | NATS subject 映射与 slot 方案的对比，以及对 nats.go 的兼容方式 |
 | [Stream 客户端协议](protocol.md) | 独立的 TCP/TLS 端口、帧、版本协商、操作及重试 |
 | [Folly I/O 设计](io.md) | 以 NATS 的读写、输出队列和慢连接处理为参考，定义 Folly 实现 |
 | [磁盘日志与恢复](storage.md) | 日志格式、保留边界、截断证明、快照安装和副本追赶 |
