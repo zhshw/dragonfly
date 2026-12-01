@@ -13,7 +13,7 @@
 
 ### Redis Raft 兼容基线
 
-2026-12-02 在 `ubuntu-bj` 上，以旧发布包 `dragonfly-raft-release-1a1c1f71` 创建七节点 Redis Raft 集群，旧包通过随包 SHA256 校验。以下两次实测均在原目录上用当前 Folly Debug 构建替换重启节点的二进制，七个节点最终全部升级。旧版 dragonfly 的 SHA256 前 12 位为 `5f89b8c8b8f7`，拆分后用于最终兼容验证的 Debug 二进制为 `22fd198b6067`。
+2026-12-02 在 `ubuntu-bj` 上，以旧发布包 `dragonfly-raft-release-1a1c1f71` 创建七节点 Redis Raft 集群，旧包通过随包 SHA256 校验。下列两个场景分别用当前 Folly Debug 和 Release 的 `dragonfly` 验证。每次都在原目录上逐个或整群替换重启，七个节点最终全部升级。旧版、当前 Debug（启用搜索）和当前 Release 可执行文件的 SHA256 前 12 位分别为 `5f89b8c8b8f7`、`c4f5bece859a` 和 `f5acd1bea6ce`。
 
 | 旧版留下的状态 | 新版实测结果 |
 | --- | --- |
@@ -36,6 +36,10 @@
 
 三副本进程用例已覆盖旧单分区扩容、旧序号与 ACK、在线迁移往返、带在途租约的整群重启、共享额度，以及逻辑桶在迁槽与扩容后的过滤。下表保留各项验收口径；不同 broker 放置和每个迁移阶段独立注入故障仍待验收。[三副本进程用例](../../../tests/integration/stream/partitions_test.go)
 
+`ubuntu-bj` 的 NVMe/ext4 上，Debug 和 Release 均通过完整的 Go Stream 进程测试，旧数据由 `b51f87ad` 的队列进程写入。启用搜索并使用 LLD 链接的 Debug 构建通过全部 123 个 `DFLY` CTest。ASan/UBSan 构建通过队列状态机、NATS 会话、Raft RPC 分派三个 CTest，并通过共享在途额度、带租约迁槽、旧单分区拆分和 Redis 前缀 tag 四个三副本进程用例。
+
+关闭搜索并使用 GNU ld.bfd 时，110 个 Debug CTest 中有 107 个通过。`page_usage_stats_test`、`blocking_controller_test` 链接失败，`rdb_test` 的八个搜索恢复用例失败。这三项异常已在拆分前的 `b51f87ad` 上复现。
+
 | 场景 | 通过条件 |
 | --- | --- |
 | Redis Raft 旧数据与协议 | 用旧版 Redis Raft 生成有已确认写入、slot 归属和快照的目录，以新版原盘重启，核对 `GET`、条件写、`WAIT`、`CLUSTER SLOTS`、`MOVED`、冻结期 `TRYAGAIN` 和迁槽后恢复。在相关读取方尚未升级时，新队列记录不得进入共享日志。[现有 KV 进程用例](../../../tests/integration/raft_data_group_test.py) |
@@ -48,3 +52,33 @@
 | 拉取公平性和序号 | 本地持续有积压时远端也能投递，并且总在途数不超过 consumer 上限。分别从高、低编号分区领取，验证按复合序号定向读取，不以数值大小推断先后。指定 subject 的最后正文仍在源组时，验证所声明的查询/条件发布行为。 |
 | 控制面换主和故障隔离 | 建队列和迁移各提交点分别终止 controller、源 leader 或目标 leader。用相同管理请求重试，核对组身份、唯一写归属、代次和投递放行状态。过期命令不得放行后续迁移，其他分区应继续接受请求。 |
 | 性能 | 同机同持久语义配对比较单分区发布和端到端吞吐，目标退化不超过 3%。分别记录 1、4、8 个分区的吞吐、P99 和积压，4 分区的原定扩展目标是 leader 均布时总吞吐接近单分区的 4 倍。[性能验收](performance.md) |
+
+### ubuntu-bj 单机三副本对照
+
+在同一台 i7-13700KF（24 个逻辑 CPU，Linux `7.0.0-43-generic`）上运行三个 voter。三个数据目录均在 WD_BLACK SN770 的 ext4 分区。旧版是 `b51f87ad` 的队列角色，候选是 `df5e087d` 的 `streamd`。二者均用 GCC 15.2 Release、`WITH_RAFT_FOLLY=ON`、同一份 Folly 和 liburing 构建。可执行文件 SHA256 前 12 位分别为 `be700174532d`、`0265337e3940`。
+
+每进程一个 Helio proactor，每个分区有独立 Raft 执行器。64 个发布协程共用 16 个连接，同步发布 128 B 正文和唯一 ID。纯发布不消费。端到端增加 64 个消费协程和 16 个连接，每次最多 Fetch 8 条，逐条 AckSync。此时客户端将未确认消息限制在 4096 条以内。单分区连 leader，多分区从三个 voter 轮流接入。每组 3 轮，每轮 60 s，去掉前 10 s。P99 分别从发布开始计到 PubAck 和 AckSync，积压为结束时已发布数减已确认数。对照对象是拆分前的队列实现。
+
+下表每项取三轮中位数。纯发布吞吐按收到 PubAck 的消息数计算，端到端吞吐按完成 AckSync 的消息数计算。端到端 P99 包含消息在队列中等待的时间。
+
+| 同机三副本 | 纯发布（条/s） | PubAck P99（ms） | 纯发布期末积压（条） | 端到端（条/s） | 端到端 P99（ms） | 端到端期末积压（条） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 旧队列，1 分区 | 13,774 | 7.06 | 828,035 | 2,162 | 1,991 | 4,088 |
+| `streamd`，1 分区 | 13,615 | 7.16 | 821,732 | 2,166 | 1,993 | 4,088 |
+| `streamd`，4 分区 | 17,089 | 8.32 | 1,025,913 | 8,515 | 1,181 | 3,966 |
+| `streamd`，8 分区 | 19,517 | 6.60 | 1,171,945 | 10,681 | 1,903 | 4,005 |
+
+新版单分区相对旧版，纯发布吞吐下降 1.15%，端到端吞吐提升 0.18%，均满足本机退化不超过 3% 的目标。相对新版单分区，4 分区端到端达到 3.93 倍，纯发布为 1.26 倍，后者未达到接近 4 倍的目标。8 分区分别达到 4.93 和 1.43 倍，端到端 P99 也从 4 分区的 1.18 秒升到 1.90 秒。在消费并发和积压上限相同的条件下，4 分区给出了这轮最低的端到端 P99。
+
+leader 由各组自行选举。4 分区端到端的三轮里，三个 voter 各自持有的 leader 数（按数量排序）均为 `3/1/0`。8 分区端到端分别为 `3/3/2`、`3/3/2`、`5/3/0`。稳定期每轮另取 12 秒采样，1、4、8 分区端到端的三个服务进程合计分别使用 1.0–1.1、1.9、3.0–3.3 个 CPU 核，设备写入分别为 42–44、118–121、176–180 MiB/s。整机 CPU 忙碌率为 6.9%–16.6%。这些样本来自同一台机器、同一块 NVMe，尚未测量独立机器上的复制延迟和扩展倍数。
+
+在 `tests/integration/stream` 中运行下列命令，用位于待测文件系统的目录作为 `TMPDIR`。`raft_storage` 需与各自二进制放在同一目录。用 `STREAM_BENCH=e2e` 切换到端到端负载，用 `STREAM_BENCH_PARTITIONS=1|4|8` 分别设定组数，旧版设为 1。[压测源码](../../../tests/integration/stream/partition_bench_test.go)
+
+```sh
+mkdir -p "$PWD/../../../build-opt/bench-data"
+export TMPDIR="$(cd ../../../build-opt/bench-data && pwd)"
+findmnt -T "$TMPDIR" -o SOURCE,FSTYPE,TARGET
+STREAMD_PATH="$(cd ../../../build-opt && pwd)/streamd" \
+  STREAM_BENCH=publish STREAM_BENCH_PARTITIONS=4 \
+  GOWORK=off go test -run '^TestPartitionBenchmark$' -v -count=1
+```
