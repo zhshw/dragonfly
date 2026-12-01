@@ -150,7 +150,12 @@ class Queue {
       if (!status.ok())
         return status;
       disk_usage_.reset();
-      historical_replay_.reset();
+
+      // A background build still reads the replay image. Its result is discarded on completion.
+      if (historical_replay_ && historical_replay_->building)
+        historical_replay_->generation = UINT64_MAX;
+      else
+        historical_replay_.reset();
     }
     return state_.Apply(log, hw);
   }
@@ -215,6 +220,12 @@ class Queue {
     QueueState image;
     int64_t cut;
     uint64_t generation;
+
+    // Set while the background thread builds the snapshot file. The image stays unchanged.
+    bool building = false;
+    optional<absl::Status> built;
+    optional<PendingQueueSnapshot> snapshot;
+    int64_t planned_us = 0;
   };
   optional<HistoricalReplay> historical_replay_;
   optional<TimePoint> compact_retry_;
@@ -233,7 +244,19 @@ absl::Status Queue::LoadCut(const raft::PartitionLog& log, QueueState* state) co
 
 absl::StatusOr<bool> Queue::Compact(RaftGroup::State state, int64_t hw) {
   auto& log = state.log;
+
+  // Each round blocks the partition owner. Log the rounds that write or remove files.
+  const auto started = steady_clock::now();
+  auto elapsed_us = [&] {
+    return duration_cast<microseconds>(steady_clock::now() - started).count();
+  };
   auto cut = log.SnapshotAtOrBefore(state_.trim_cut);
+  if (historical_replay_ && historical_replay_->building)
+    return false;
+  if (historical_replay_ && historical_replay_->built &&
+      (historical_replay_->cut != state_.trim_cut ||
+       historical_replay_->generation != log.content_generation()))
+    historical_replay_.reset();
   if (!cut || cut->end_offset != state_.trim_cut) {
     if (!historical_replay_ || historical_replay_->cut != state_.trim_cut ||
         historical_replay_->generation != log.content_generation()) {
@@ -250,10 +273,34 @@ absl::StatusOr<bool> Queue::Compact(RaftGroup::State state, int64_t hw) {
       return s;
     if (image.applied < state_.trim_cut)
       return false;
-    if (auto s = WriteQueueSnapshot(image, state_.trim_end, hw, cluster_id_,
-                                    state.replication.membership(), &log);
-        !s.ok())
+    auto& replay = *historical_replay_;
+    if (!replay.built) {
+      // Encoding, writing, validating and syncing the file run off the owner.
+      auto pending =
+          BeginQueueSnapshot(image, state_.trim_end, hw, state.replication.membership(), log);
+      if (!pending.ok())
+        return pending.status();
+      replay.snapshot = *std::move(pending);
+      replay.building = true;
+      replay.planned_us = elapsed_us();
+      group_->Encode(
+          [this, &log] {
+            auto& replay = *historical_replay_;
+            replay.built = BuildQueueSnapshot(replay.image, cluster_id_, &*replay.snapshot, log);
+          },
+          [this] { historical_replay_->building = false; });
+      return false;
+    }
+    if (!replay.built->ok()) {
+      auto status = *replay.built;
+      historical_replay_.reset();
+      return status;
+    }
+    if (auto s = log.InstallSnapshot(replay.snapshot->writer.get(), hw); !s.ok())
       return s;
+    LOG(INFO) << "Stream queue snapshot at " << state_.trim_cut << ": " << image.messages.size()
+              << " messages, " << image.enqueues.size() + image.acknowledged.size()
+              << " receipts, owner blocked " << replay.planned_us + elapsed_us() << " us";
     cut = log.SnapshotAtOrBefore(state_.trim_cut);
   } else {
     // Resume if the process died after the snapshot was published, before truncating.
@@ -267,8 +314,11 @@ absl::StatusOr<bool> Queue::Compact(RaftGroup::State state, int64_t hw) {
     return absl::DataLossError("Missing expected queue snapshot after publishing");
   historical_replay_.reset();
   disk_usage_.reset();
+  const auto delete_started = elapsed_us();
   if (auto s = log.DeleteBeforeSnapshot(*cut, hw); !s.ok())
     return s;
+  LOG(INFO) << "Stream queue log start " << state_.trim_cut << ": removal blocked "
+            << elapsed_us() - delete_started << " us";
   return true;
 }
 

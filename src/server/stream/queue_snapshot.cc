@@ -4,8 +4,10 @@
 
 #include "server/stream/queue_snapshot.h"
 
+#include <chrono>
 #include <cstring>
 
+#include "base/logging.h"
 #include "server/cluster/raft/log/record_batch.h"
 #include "server/cluster/raft/quorum/membership_history.h"
 
@@ -248,32 +250,45 @@ absl::Status ValidateQueueSnapshot(const raft::SnapshotWriter& writer, QueuePoli
       .status();
 }
 
-absl::Status WriteQueueSnapshot(const QueueState& image, int64_t resume_at, int64_t hw,
-                                string_view cluster_id, const raft::MembershipHistory& membership,
-                                raft::PartitionLog* log) {
-  if (!image.initialized || image.applied <= log->StartOffset() || resume_at <= image.applied ||
+absl::StatusOr<PendingQueueSnapshot> BeginQueueSnapshot(const QueueState& image, int64_t resume_at,
+                                                        int64_t hw,
+                                                        const raft::MembershipHistory& membership,
+                                                        const raft::PartitionLog& log) {
+  if (!image.initialized || image.applied <= log.StartOffset() || resume_at <= image.applied ||
       resume_at > hw)
     return absl::InvalidArgumentError("Invalid committed queue snapshot cut");
 
-  auto last = log->Read(image.applied - 1, image.applied, 0);
+  auto last = log.Read(image.applied - 1, image.applied, 0);
   if (!last.ok())
     return last.status();
   auto info = raft::DecodeRecordBatch(*last);
   if (!info.ok())
     return info.status();
-  auto cut = info->end;
-  if (cut.end_offset != image.applied)
+  if (info->end.end_offset != image.applied)
     return absl::DataLossError("Queue snapshot cut is not a batch boundary");
-  auto now = info->timestamp_ms;
-  auto header = membership.SnapshotHeader(cut, now, now);
+  auto header = membership.SnapshotHeader(info->end, info->timestamp_ms, info->timestamp_ms);
   if (!header.ok())
     return header.status();
-  auto header_info = raft::DecodeRecordBatch(*header);
+  auto used = log.StorageBytes();
+  if (!used.ok())
+    return used.status();
+  return PendingQueueSnapshot{info->end, info->timestamp_ms, *std::move(header), *used, resume_at};
+}
+
+absl::Status BuildQueueSnapshot(const QueueState& image, string_view cluster_id,
+                                PendingQueueSnapshot* pending, const raft::PartitionLog& log) {
+  using Clock = chrono::steady_clock;
+  const auto started = Clock::now();
+  auto us = [&] {
+    return chrono::duration_cast<chrono::microseconds>(Clock::now() - started).count();
+  };
+  auto header_info = raft::DecodeRecordBatch(pending->header);
   if (!header_info.ok())
     return header_info.status();
-
-  string image_bytes = Encode(image, resume_at, cluster_id);
-  string bytes = *std::move(header);
+  const auto cut = pending->cut;
+  const auto now = pending->timestamp_ms;
+  string image_bytes = Encode(image, pending->resume_at, cluster_id);
+  string bytes = std::move(pending->header);
   int64_t offset = header_info->end.end_offset;
   for (string_view remaining(image_bytes); !remaining.empty();) {
     auto chunk = remaining.substr(0, kChunk);
@@ -286,19 +301,39 @@ absl::Status WriteQueueSnapshot(const QueueState& image, int64_t resume_at, int6
   if (!footer.ok())
     return footer.status();
   bytes.append(*footer);
-  auto used = log->StorageBytes();
-  if (!used.ok())
-    return used.status();
-  if (*used > image.policy.max_log_bytes || bytes.size() > image.policy.max_log_bytes - *used)
+  if (pending->used > image.policy.max_log_bytes ||
+      bytes.size() > image.policy.max_log_bytes - pending->used)
     return absl::ResourceExhaustedError("Insufficient disk budget for a temporary queue snapshot");
-  auto writer = log->BeginSnapshot(cut, bytes.size());
+  const auto encoded = us();
+
+  // BeginSnapshot only creates a temporary file. It reads immutable directory state.
+  auto writer = log.BeginSnapshot(cut, bytes.size());
   if (!writer.ok())
     return writer.status();
   if (auto s = (*writer)->Append(0, bytes); !s.ok())
     return s;
-  return log->InstallSnapshot(writer->get(), hw, [&](const auto& source) {
-    return ValidateQueueSnapshot(source, image.policy, cluster_id);
-  });
+  const auto written = us();
+  if (auto s = (*writer)->Prepare([&](const auto& source) {
+        return ValidateQueueSnapshot(source, image.policy, cluster_id);
+      });
+      !s.ok())
+    return s;
+  VLOG(1) << "Stream queue snapshot " << bytes.size() << " bytes: encode " << encoded
+          << " us, write " << written - encoded << " us, validate and sync " << us() - written
+          << " us";
+  pending->writer = *std::move(writer);
+  return absl::OkStatus();
+}
+
+absl::Status WriteQueueSnapshot(const QueueState& image, int64_t resume_at, int64_t hw,
+                                string_view cluster_id, const raft::MembershipHistory& membership,
+                                raft::PartitionLog* log) {
+  auto pending = BeginQueueSnapshot(image, resume_at, hw, membership, *log);
+  if (!pending.ok())
+    return pending.status();
+  if (auto s = BuildQueueSnapshot(image, cluster_id, &*pending, *log); !s.ok())
+    return s;
+  return log->InstallSnapshot(pending->writer.get(), hw);
 }
 
 }  // namespace dfly::stream

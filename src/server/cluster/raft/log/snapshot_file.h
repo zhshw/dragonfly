@@ -58,6 +58,9 @@ class SnapshotWriter {
   // Inspect the completed download before its name or log cut becomes durable.
   absl::StatusOr<SnapshotChunk> Read(int64_t position, size_t max_bytes) const;
 
+  // Validate and sync the complete file off the group owner. InstallSnapshot then skips both.
+  absl::Status Prepare(const SnapshotValidator& validate);
+
  private:
   friend class PartitionLog;
   static absl::StatusOr<std::unique_ptr<SnapshotWriter>> Create(const std::filesystem::path& dir,
@@ -71,6 +74,7 @@ class SnapshotWriter {
   int dir_fd_ = -1;
   int fd_ = -1;
   std::string temp_;
+  bool prepared_ = false;
   bool published_ = false;
 };
 

@@ -212,8 +212,8 @@ absl::StatusOr<SnapshotChunk> SnapshotWriter::Read(int64_t position, size_t max_
   return ReadChunk(fd_, size_, position, max_bytes);
 }
 
-absl::Status SnapshotWriter::Freeze(const SnapshotValidator& validate) {
-  if (position_ != size_)
+absl::Status SnapshotWriter::Prepare(const SnapshotValidator& validate) {
+  if (published_ || position_ != size_)
     return absl::FailedPreconditionError("Incomplete Kafka snapshot");
   if (auto s = ValidateFile(fd_, id_); !s.ok())
     return s;
@@ -223,6 +223,15 @@ absl::Status SnapshotWriter::Freeze(const SnapshotValidator& validate) {
   }
   if (fsync(fd_) == -1)
     return DiskError("Syncing complete Kafka snapshot");
+  prepared_ = true;
+  return absl::OkStatus();
+}
+
+absl::Status SnapshotWriter::Freeze(const SnapshotValidator& validate) {
+  if (!prepared_) {
+    if (auto s = Prepare(validate); !s.ok())
+      return s;
+  }
 
   // Multiple downloads of the same ID must never replace an already published file.
   if (linkat(dir_fd_, temp_.c_str(), dir_fd_, SnapshotName(id_).c_str(), 0) == -1)

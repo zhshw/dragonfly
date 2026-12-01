@@ -335,5 +335,36 @@ TEST_F(QueueStateTest, LeaseClockResumesFromCommittedRecords) {
   EXPECT_EQ(replayed.ready, (set<uint64_t>{1}));
 }
 
+TEST_F(QueueStateTest, SnapshotBuildsOffOwnerAndPublishesOnInstall) {
+  Enqueue(Id{1}, 'a');
+  Enqueue(Id{2}, 'b');
+  Trim(1);
+  raft::MembershipHistory membership;
+  ASSERT_TRUE(membership.Update(*log_).ok());
+  QueueState image(policy_);
+  ASSERT_TRUE(image.Apply(*log_, 3).ok());
+
+  // A build that is dropped before installation removes its temporary file.
+  auto dropped = BeginQueueSnapshot(image, 4, 4, membership, *log_);
+  ASSERT_TRUE(dropped.ok()) << dropped.status();
+  ASSERT_TRUE(BuildQueueSnapshot(image, "cluster", &*dropped, *log_).ok());
+  dropped->writer.reset();
+  for (const auto& entry : filesystem::directory_iterator(dir_))
+    EXPECT_FALSE(entry.path().string().ends_with(".part")) << entry.path();
+
+  auto pending = BeginQueueSnapshot(image, 4, 4, membership, *log_);
+  ASSERT_TRUE(pending.ok()) << pending.status();
+  ASSERT_TRUE(BuildQueueSnapshot(image, "cluster", &*pending, *log_).ok());
+
+  // The built file is synced but not named until the owner installs it.
+  EXPECT_FALSE(log_->SnapshotAtOrBefore(3).has_value());
+  EXPECT_TRUE(absl::IsNotFound(log_->ReadSnapshot({1, 3}, 0, 1).status()));
+  ASSERT_TRUE(log_->InstallSnapshot(pending->writer.get(), 4).ok());
+  ASSERT_EQ(log_->SnapshotAtOrBefore(3), (raft::LogPosition{1, 3}));
+  auto restored = ReadQueueSnapshot(*log_, {1, 3}, policy_, "cluster");
+  ASSERT_TRUE(restored.ok()) << restored.status();
+  EXPECT_EQ(restored->ready, (set<uint64_t>{1, 2}));
+}
+
 }  // namespace
 }  // namespace dfly::stream

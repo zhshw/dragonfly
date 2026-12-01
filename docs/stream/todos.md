@@ -13,16 +13,11 @@
 | 分区合批提交 | 入队、ACK 和租约共用一个多记录批次，读正文不阻塞写入。16 连接发布吞吐从约 2.4k 提升到约 6.7k msg/s | [batch_test.go](../../tests/integration/stream/batch_test.go) · [STREAM-001](issues/STREAM-001-single-proposal.md) |
 | 租约复制时钟 | 租约到期改用复制时钟，墙钟跳变和节点间偏差不影响到期和重投 | [lease_clock_test.go](../../tests/integration/stream/lease_clock_test.go) · [STREAM-002](issues/STREAM-002-lease-wall-clock.md) |
 | NATS 换主发现 | `INFO` 公布所有 voter 地址，follower 回复错误后断开，`nats.go` 默认重连到新 leader | [nats_failover_test.go](../../tests/integration/stream/nats_failover_test.go) · [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) |
+| 后台构建快照 | 快照编码、写入、校验和同步移到后台线程。10 万条积压时分区线程阻塞从 321 ms 降到 6 ms | [compaction_test.go](../../tests/integration/stream/compaction_test.go) · [STREAM-003](issues/STREAM-003-sync-compaction.md) |
 
 ## 下一步
 
-处理 [STREAM-003](issues/STREAM-003-sync-compaction.md)：先测回收时分区线程的阻塞时长。
-
-## 待处理问题
-
-| 编号 | 问题 | 排期 |
-| --- | --- | --- |
-| [STREAM-003](issues/STREAM-003-sync-compaction.md) | 回收在分区 owner 上同步写快照 | 下一步 |
+已记录的问题都已修复。下一个模块从后续模块里选，建议先做 TLS 与连接背压。
 
 ## 后续模块
 
