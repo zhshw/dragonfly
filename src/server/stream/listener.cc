@@ -127,20 +127,27 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       const uint64_t correlation = ++last_nats_request;
       inflight.insert(correlation);
       weak_ptr<Connection> weak = shared_from_this();
-      if (!server->handler_(
-              std::move(work.request), closed,
-              [weak, loop = server->Loop(), correlation,
-               reply = work.reply](string result) mutable {
-                loop->runInEventBaseThreadAlwaysEnqueue(
-                    [weak, correlation, reply = std::move(reply), result = std::move(result)] {
-                      if (auto conn = weak.lock();
-                          conn && conn->socket && !conn->close_after_output) {
-                        conn->QueueOutput(correlation, conn->nats->Complete(reply, result));
-                        conn->Process();
-                      }
-                    });
-              })) {
-        QueueOutput(correlation, nats->Complete(work.reply, StatusPayload(Code::kBusy)));
+      if (!server->handler_(std::move(work.request), closed,
+                            [weak, loop = server->Loop(), correlation,
+                             reply = work.reply](string result) mutable {
+                              loop->runInEventBaseThreadAlwaysEnqueue([weak, correlation,
+                                                                       reply = std::move(reply),
+                                                                       result = std::move(result)] {
+                                if (auto conn = weak.lock();
+                                    conn && conn->socket && !conn->close_after_output) {
+                                  auto completion = conn->nats->Complete(reply, result);
+                                  conn->close_after_output |= completion.close_after_output;
+                                  conn->QueueOutput(correlation, std::move(completion.output));
+                                  if (!conn->socket)
+                                    return;
+                                  if (conn->close_after_output && conn->output.empty() &&
+                                      conn->writing_ids.empty())
+                                    return conn->Close();
+                                  conn->Process();
+                                }
+                              });
+                            })) {
+        QueueOutput(correlation, nats->Complete(work.reply, StatusPayload(Code::kBusy)).output);
       }
     }
 

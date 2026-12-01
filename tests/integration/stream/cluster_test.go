@@ -148,7 +148,11 @@ func (c *cluster) start(i int) {
 		"--requirepass=" + password, "--dir=" + n.dir, "--logtostderr",
 	}
 	if n.nats != "" {
-		args = append(args, "--stream_nats_listen="+n.nats)
+		var natsVoters []string
+		for voter := range c.nodes {
+			natsVoters = append(natsVoters, fmt.Sprintf("%d@%s", voter, c.nodes[voter].nats))
+		}
+		args = append(args, "--stream_nats_listen="+n.nats, "--stream_nats_voters="+strings.Join(natsVoters, ","))
 	}
 	log, err := os.OpenFile(n.log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	require(c.t, err)

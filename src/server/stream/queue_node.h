@@ -34,6 +34,7 @@ struct QueueOptions {
   uint64_t max_log_bytes;
   std::string credential;
   std::string nats_listen;
+  std::string nats_voters;
   ReceiptPolicy receipts;
 };
 

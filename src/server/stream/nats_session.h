@@ -14,6 +14,9 @@ struct NatsConfig {
   Resource resource;
   uint32_t lease_ms;
   uint32_t max_inflight;
+
+  // NATS host:port of every voter, advertised as connect_urls for leader failover.
+  std::vector<std::string> connect_urls = {};
 };
 
 // Translates a small JetStream request surface into the same queue operations as Stream v1.
@@ -39,10 +42,17 @@ class NatsSession {
     bool close_after_output = false;
   };
 
+  struct Completion {
+    std::string output;
+
+    // A follower replies, then closes so the client reconnects through connect_urls.
+    bool close_after_output = false;
+  };
+
   NatsSession(NatsConfig config, std::string_view credential);
   std::string ConnectInfo(uint16_t port) const;
   Action Next(std::string_view input);
-  std::string Complete(const Reply& request, std::string_view result);
+  Completion Complete(const Reply& request, std::string_view result);
 
  private:
   struct Subscription {
@@ -56,6 +66,7 @@ class NatsSession {
                  std::string_view body);
   std::string Deliver(std::string_view inbox, std::string_view body = {},
                       std::string_view reply = {}, std::string_view headers = {});
+  std::string Respond(const Reply& request, bool success, uint16_t code, Reader* reader);
   std::string PullReply(const Reply& request, Reader* reader);
 
   NatsConfig config_;

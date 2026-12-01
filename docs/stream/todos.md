@@ -12,17 +12,17 @@
 | 回执保留窗口 | 入队和 ACK 回执各有时间窗与条数上限，淘汰时间随日志复制，兼容旧快照 | [receipts_test.go](../../tests/integration/stream/receipts_test.go) |
 | 分区合批提交 | 入队、ACK 和租约共用一个多记录批次，读正文不阻塞写入。16 连接发布吞吐从约 2.4k 提升到约 6.7k msg/s | [batch_test.go](../../tests/integration/stream/batch_test.go) · [STREAM-001](issues/STREAM-001-single-proposal.md) |
 | 租约复制时钟 | 租约到期改用复制时钟，墙钟跳变和节点间偏差不影响到期和重投 | [lease_clock_test.go](../../tests/integration/stream/lease_clock_test.go) · [STREAM-002](issues/STREAM-002-lease-wall-clock.md) |
+| NATS 换主发现 | `INFO` 公布所有 voter 地址，follower 回复错误后断开，`nats.go` 默认重连到新 leader | [nats_failover_test.go](../../tests/integration/stream/nats_failover_test.go) · [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) |
 
 ## 下一步
 
-处理 [STREAM-004](issues/STREAM-004-nats-leader-discovery.md)：NATS 客户端换主后自动找到新 leader。
+处理 [STREAM-003](issues/STREAM-003-sync-compaction.md)：先测回收时分区线程的阻塞时长。
 
 ## 待处理问题
 
 | 编号 | 问题 | 排期 |
 | --- | --- | --- |
-| [STREAM-003](issues/STREAM-003-sync-compaction.md) | 回收在分区 owner 上同步写快照 | 先测阻塞时长 |
-| [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) | NATS 客户端换主后找不到 leader | 下一步 |
+| [STREAM-003](issues/STREAM-003-sync-compaction.md) | 回收在分区 owner 上同步写快照 | 下一步 |
 
 ## 后续模块
 
@@ -31,7 +31,6 @@
 | [Folly follower 异步追加](todos/follower-async-append.md) | 迟到的 I/O 完成推进了错误的持久位置 | 可控 I/O 单测注入短写、同步失败和旧任期完成。合批后先确认 follower 追加是瓶颈再实施。 |
 | TLS 与连接背压 | 慢连接占满输出队列，拖住健康 worker | 实际 TLS 连接覆盖认证失败和拆包。停止读取一条连接，检查缓冲上限与写超时，同时健康连接仍能完成领取和确认。 |
 | 消费控制 | 超时、NACK 与 ACK 竞争，旧 token 确认了新尝试 | 用可控时钟单测各事件顺序和重试上限。三副本在租约期间切主，核对重投次数及旧 token 的 `STALE_TOKEN` 响应。 |
-| NATS 客户端故障恢复 | 连接留在旧 leader，切主期间的发布或 ACK 结果不明确 | 见 [STREAM-004](issues/STREAM-004-nats-leader-discovery.md)。 |
 | 多分区控制面 | 控制器换主时重复建组，旧路由继续引流 | 在分区创建和切换期间终止 controller。重放相同请求后核对组身份和路由代次，并验证其他分区继续处理请求。 |
 | 副本管理与均衡 | 追赶中的副本升票导致多数派失效 | 单测成员变更前置条件。进程测试暂停 learner 追赶并故障一个旧 voter，检查在追平之前保留原投票配置。 |
 | 运维和性能验收 | 吞吐提高但尾延迟、积压或恢复时间恶化 | 在同机、同三副本持久确认条件下与 Go JetStream 配对。记录确认速率、P99、积压和换主恢复时长。 |

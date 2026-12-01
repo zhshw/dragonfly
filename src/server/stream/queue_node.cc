@@ -4,6 +4,7 @@
 
 #include "server/stream/queue_node.h"
 
+#include <absl/strings/str_cat.h>
 #include <openssl/rand.h>
 #include <unistd.h>
 
@@ -802,6 +803,20 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
     }
     nats_address = parsed->front();
   }
+  vector<string> nats_urls;
+  if (!options.nats_voters.empty()) {
+    auto parsed = raft::ParseVoterConnections(options.nats_voters);
+    if (!nats_address || !parsed.ok() || parsed->size() != voters->size() ||
+        !parsed->contains(options.node_id) || parsed->at(options.node_id) != *nats_address) {
+      return absl::InvalidArgumentError("NATS voter endpoints must match the voters and listener");
+    }
+    for (const auto& [id, endpoint] : *parsed) {
+      if (!voters->contains(id))
+        return absl::InvalidArgumentError(
+            "NATS voter endpoints must match the voters and listener");
+      nats_urls.push_back(absl::StrCat(endpoint.host, ":", endpoint.port));
+    }
+  }
   if (options.credential.empty() || options.credential.size() > 1024 ||
       options.partition > INT32_MAX || options.lease_ms < 100 || options.lease_ms > 3600000 ||
       options.max_inflight == 0 || options.max_inflight > 65536 ||
@@ -821,8 +836,9 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
   Listener stream(options.credential, submit);
   optional<Listener> nats;
   if (nats_address)
-    nats.emplace(std::move(options.credential), submit,
-                 NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight});
+    nats.emplace(
+        std::move(options.credential), submit,
+        NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight, std::move(nats_urls)});
   auto opened = RaftGroup::Open(
       options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters, false,
       [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); },

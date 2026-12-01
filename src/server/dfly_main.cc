@@ -99,6 +99,8 @@ ABSL_FLAG(string, raft_quorum_voters, "",
 #ifdef DFLY_USE_STREAM
 ABSL_FLAG(string, stream_listen, "", "Stream client loopback host:port.");
 ABSL_FLAG(string, stream_nats_listen, "", "Optional NATS-compatible client loopback host:port.");
+ABSL_FLAG(string, stream_nats_voters, "",
+          "NATS client endpoints of all voters as id@host:port, advertised for leader failover.");
 ABSL_FLAG(string, stream_voters, "",
           "Stream client endpoints as id@host:port, separated by commas.");
 ABSL_FLAG(string, stream_queue_id, "", "Base64url queue UUID for the Stream partition.");
@@ -403,6 +405,7 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
          GetFlag(FLAGS_stream_max_log_bytes),
          GetPassword(),
          GetFlag(FLAGS_stream_nats_listen),
+         GetFlag(FLAGS_stream_nats_voters),
          {GetFlag(FLAGS_stream_enqueue_receipt_ms), GetFlag(FLAGS_stream_ack_receipt_ms),
           GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)}},
         pool, acceptor);

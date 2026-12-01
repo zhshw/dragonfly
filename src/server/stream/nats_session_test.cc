@@ -51,8 +51,30 @@ TEST(NatsSessionTest, StaleAckUsesAnErrorTheGoClientRecognizes) {
   auto payload = StatusPayload(Code::kOk);
   Put<uint16_t>(1, &payload);
   Put<uint16_t>(static_cast<uint16_t>(Code::kStaleToken), &payload);
-  EXPECT_EQ(session.Complete(response, payload),
+  auto completion = session.Complete(response, payload);
+  EXPECT_EQ(completion.output,
             "HMSG _INBOX.test.one 1 30 30\r\nNATS/1.0 503 No Responders\r\n\r\n\r\n");
+  EXPECT_FALSE(completion.close_after_output);
+}
+
+TEST(NatsSessionTest, FollowerAdvertisesVotersAndClosesAfterNotLeader) {
+  NatsSession session({{}, 1000, 8, {"127.0.0.1:4222", "127.0.0.1:4223"}}, "secret");
+  EXPECT_NE(
+      session.ConnectInfo(4222).find("\"connect_urls\":[\"127.0.0.1:4222\",\"127.0.0.1:4223\"]}"),
+      string::npos);
+  EXPECT_EQ(NatsSession({{}, 1000, 8}, "secret").ConnectInfo(1).find("connect_urls"), string::npos);
+  session.Next(kConnect);
+  session.Next("SUB _INBOX.test.* 1\r\n");
+  const auto not_leader = ErrorPayload(Code::kNotLeader, "not leader");
+  auto publish = session.Complete({Op::kEnqueue, "_INBOX.test.one", 1}, not_leader);
+  EXPECT_TRUE(publish.close_after_output);
+  EXPECT_NE(publish.output.find("\"err_code\":10009"), string::npos);
+  auto ack = session.Complete({Op::kAck, "_INBOX.test.two", 1}, not_leader);
+  EXPECT_TRUE(ack.close_after_output);
+  EXPECT_NE(ack.output.find("503 No Responders"), string::npos);
+  auto pull = session.Complete({Op::kTake, {}, 1}, not_leader);
+  EXPECT_TRUE(pull.close_after_output);
+  EXPECT_TRUE(pull.output.empty());
 }
 }  // namespace
 }  // namespace dfly::stream

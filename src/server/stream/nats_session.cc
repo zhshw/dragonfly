@@ -149,10 +149,14 @@ NatsSession::NatsSession(NatsConfig config, string_view credential)
 }
 
 string NatsSession::ConnectInfo(uint16_t port) const {
+  string urls;
+  for (const auto& url : config_.connect_urls)
+    absl::StrAppend(&urls, urls.empty() ? "" : ",", "\"", url, "\"");
   return absl::StrCat("INFO {\"server_id\":\"DRAGONFLY", port,
                       "\",\"server_name\":\"dragonfly-stream\",\"version\":\"2.11.0\",\"proto\":1,"
                       "\"auth_required\":true,\"jetstream\":true,\"headers\":true,\"max_payload\":",
-                      kMaxMessage, "}\r\n");
+                      kMaxMessage, urls.empty() ? "" : ",\"connect_urls\":[", urls,
+                      urls.empty() ? "" : "]", "}\r\n");
 }
 
 NatsSession::Action NatsSession::Next(string_view input) {
@@ -343,28 +347,44 @@ string NatsSession::Deliver(string_view inbox, string_view body, string_view rep
   return {};
 }
 
-string NatsSession::Complete(const Reply& request, string_view result) {
-  if (request.inbox.empty())
-    return {};
+NatsSession::Completion NatsSession::Complete(const Reply& request, string_view result) {
   Reader reader(result);
   uint16_t code = static_cast<uint16_t>(Code::kUnavailable);
   const bool success = reader.Number(&code) && code == static_cast<uint16_t>(Code::kOk);
+  if (!success && code == static_cast<uint16_t>(Code::kNotLeader)) {
+    // JetStream's "not leader" error. The request was not appended and is safe to retry.
+    Completion completion{{}, true};
+    if (!request.inbox.empty()) {
+      completion.output =
+          request.op == Op::kEnqueue
+              ? Deliver(request.inbox,
+                        ApiError(500, 10009, "JetStream cluster can not handle request"))
+              : Deliver(request.inbox, {}, {}, kNoResponders);
+    }
+    return completion;
+  }
+  return {Respond(request, success, code, &reader)};
+}
+
+string NatsSession::Respond(const Reply& request, bool success, uint16_t code, Reader* reader) {
+  if (request.inbox.empty())
+    return {};
   if (request.op == Op::kAck) {
     uint16_t count, item;
-    if (success && reader.Number(&count) && count == 1 && reader.Number(&item) && item == 0)
+    if (success && reader->Number(&count) && count == 1 && reader->Number(&item) && item == 0)
       return Deliver(request.inbox);
 
     // nats.go's AckSync treats status 503 as an error and marks any ordinary reply as success.
     return Deliver(request.inbox, {}, {}, kNoResponders);
   }
   if (request.op == Op::kTake) {
-    return success ? PullReply(request, &reader) : Deliver(request.inbox, {}, {}, kNoResponders);
+    return success ? PullReply(request, reader) : Deliver(request.inbox, {}, {}, kNoResponders);
   }
   uint16_t count;
   uint64_t sequence;
   uint8_t duplicate;
-  if (success && reader.Number(&count) && count == 1 && reader.Number(&sequence) &&
-      reader.Number(&duplicate)) {
+  if (success && reader->Number(&count) && count == 1 && reader->Number(&sequence) &&
+      reader->Number(&duplicate)) {
     return Deliver(request.inbox, absl::StrCat("{\"stream\":\"WORK\",\"seq\":", sequence,
                                                ",\"duplicate\":", duplicate ? "true}" : "false}"));
   }
