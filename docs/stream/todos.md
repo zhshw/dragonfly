@@ -15,18 +15,19 @@
 | NATS 换主发现 | `INFO` 公布所有 voter 地址，follower 回复错误后断开，`nats.go` 默认重连到新 leader | [nats_failover_test.go](../../tests/integration/stream/nats_failover_test.go) · [STREAM-004](issues/STREAM-004-nats-leader-discovery.md) |
 | 后台构建快照 | 快照编码、写入、校验和同步移到后台线程。10 万条积压时分区线程阻塞从 321 ms 降到 6 ms | [compaction_test.go](../../tests/integration/stream/compaction_test.go) · [STREAM-003](issues/STREAM-003-sync-compaction.md) |
 | 消费控制 | NACK、按尝试次数退避的重投延迟、Failed 终态和分页读取，NATS 的 `-NAK`、`NakWithDelay`、`+WPI`、`+TERM`。重试策略可配置，旧日志按原行为回放 | [consumer_test.go](../../tests/integration/stream/consumer_test.go) · [消费控制](todos/consumer-control.md) |
+| 静态多分区 | `--stream_partitions=N` 在一个进程打开 N 个独立队列组，Raft、Stream 端口共享并按分区分发，各分区独立选主和恢复 | [partitions_test.go](../../tests/integration/stream/partitions_test.go) · [多分区](todos/multi-partition.md) |
 | 慢连接隔离 | 客户端停止读取后，服务端在 3 s 发送期限内重置该连接，健康连接照常领取和确认。被断开连接的租约到期后重投 | [backpressure_test.go](../../tests/integration/stream/backpressure_test.go) |
 
 ## 下一步
 
-多分区控制面：controller 建组、路由代次和分区切换。
+[多分区控制面](todos/multi-partition.md)：静态多分区已完成。下一项是 NATS 多分区，再接 controller 队列目录。
 
 ## 后续模块
 
 | 模块 | 担忧 | 对应测试 |
 | --- | --- | --- |
 | [Folly follower 异步追加](todos/follower-async-append.md) | 迟到的 I/O 完成推进了错误的持久位置 | 可控 I/O 单测注入短写、同步失败和旧任期完成。合批后先确认 follower 追加是瓶颈再实施。 |
-| 多分区控制面 | 控制器换主时重复建组，旧路由继续引流 | 在分区创建和切换期间终止 controller。重放相同请求后核对组身份和路由代次，并验证其他分区继续处理请求。 |
+| [多分区控制面](todos/multi-partition.md) | 控制器换主时重复建组，旧路由继续引流 | 在分区创建和切换期间终止 controller。重放相同请求后核对组身份和路由代次，并验证其他分区继续处理请求。 |
 | 副本管理与均衡 | 追赶中的副本升票导致多数派失效 | 单测成员变更前置条件。进程测试暂停 learner 追赶并故障一个旧 voter，检查在追平之前保留原投票配置。 |
 | [性能验收](todos/performance.md) | 吞吐提高但尾延迟、积压或恢复时间恶化 | 在同机、同三副本持久确认条件下与 Go JetStream 配对。记录确认速率、P99、积压和换主恢复时长。 |
 | [TLS](todos/tls.md)（优先级最低，用 Folly I/O 配套 TLS） | 明文监听暴露凭据，握手占满连接名额 | 实际 TLS 连接覆盖证书失败、认证失败和拆包。握手超时和未认证连接数计入限额。 |

@@ -21,6 +21,7 @@
 #include "server/cluster/raft/transport/raft_listener.h"
 #include "server/stream/listener.h"
 #include "server/stream/nats_session.h"
+#include "server/stream/partition_rpc.h"
 #include "server/stream/queue_snapshot.h"
 #include "server/stream/queue_state.h"
 #include "util/accept_server.h"
@@ -34,6 +35,7 @@ namespace raft = cluster::raft;
 using raft::RaftGroup;
 
 constexpr size_t kMaxQueued = 256;
+constexpr uint32_t kMaxPartitions = 64;
 constexpr auto kCommitTimeout = seconds(5);
 
 // One in-flight batch carries at most this many records and replicates within one Stream frame.
@@ -998,10 +1000,11 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
       nats_urls.push_back(absl::StrCat(endpoint.host, ":", endpoint.port));
     }
   }
-  if (options.credential.empty() || options.credential.size() > 1024 ||
-      options.partition > INT32_MAX || options.lease_ms < 100 || options.lease_ms > 3600000 ||
-      options.max_inflight == 0 || options.max_inflight > 65536 ||
-      options.max_log_bytes < 2 * kLogHeadroom) {
+  if (options.credential.empty() || options.credential.size() > 1024 || options.partitions == 0 ||
+      options.partitions > kMaxPartitions ||
+      options.partition > uint32_t(INT32_MAX) - (options.partitions - 1) ||
+      options.lease_ms < 100 || options.lease_ms > 3600000 || options.max_inflight == 0 ||
+      options.max_inflight > 65536 || options.max_log_bytes < 2 * kLogHeadroom) {
     return absl::InvalidArgumentError("Invalid queue credential, partition, lease or capacity");
   }
   auto policy = QueuePolicy{{*queue_id, options.partition},
@@ -1019,32 +1022,48 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
     retry = options.retry;
   }
   const uint32_t max_deliver = options.retry.max_attempts;
-  Queue queue(policy, options.receipts, std::move(retry), options.cluster_id,
-              std::move(*addresses));
-  auto submit = [&](auto request, auto closed, auto reply) {
-    return queue.Submit(std::move(request), std::move(closed), std::move(reply));
+
+  // Every partition is an independent Raft group with its own directory, log and owner. The
+  // Raft, Stream and NATS listeners are shared and route each request by its partition.
+  map<uint32_t, unique_ptr<Queue>> queues;
+  for (uint32_t i = 0; i < options.partitions; ++i) {
+    auto partition_policy = policy;
+    partition_policy.resource.partition = options.partition + i;
+    queues.emplace(partition_policy.resource.partition,
+                   make_unique<Queue>(partition_policy, options.receipts, retry, options.cluster_id,
+                                      *addresses));
+  }
+  auto submit = [&](Request request, auto closed, Listener::Reply reply) {
+    auto queue = queues.find(request.resource.partition);
+    if (queue == queues.end() || request.resource.queue != policy.resource.queue) {
+      reply(ErrorPayload(Code::kUnknownPartition, "Unknown queue partition"));
+      return true;
+    }
+    return queue->second->Submit(std::move(request), std::move(closed), std::move(reply));
   };
   Listener stream(options.credential, submit);
+
+  // NATS clients see one stream backed by the first partition.
   optional<Listener> nats;
   if (nats_address)
     nats.emplace(std::move(options.credential), submit,
                  NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight,
                             std::move(nats_urls), max_deliver});
-  auto opened = RaftGroup::Open(
-      options.dir, *identity, RaftGroup::Kind::kQueue, options.partition, *voters, false,
-      [&](const auto& log, int64_t hw) { return queue.Apply(log, hw); },
-      [&](const auto& writer) { return queue.ValidateSnapshot(writer); },
-      min<uint64_t>(policy.max_log_bytes / 4, SIZE_MAX));
-  if (!opened.ok())
-    return opened.status();
-
-  auto& group = **opened;
-  queue.Attach(&group);
-  auto handlers = group.Handlers();
-  handlers.add_voter = {};
-  handlers.remove_voter = {};
-  handlers.update_voter = {};
-  raft::RaftServer peers(raft::kMaxRaftFrame, std::move(handlers));
+  vector<unique_ptr<RaftGroup>> groups;
+  PartitionRpc rpc;
+  for (auto& [partition, queue] : queues) {
+    auto opened = RaftGroup::Open(
+        options.dir, *identity, RaftGroup::Kind::kQueue, partition, *voters, false,
+        [queue = queue.get()](const auto& log, int64_t hw) { return queue->Apply(log, hw); },
+        [queue = queue.get()](const auto& writer) { return queue->ValidateSnapshot(writer); },
+        min<uint64_t>(policy.max_log_bytes / 4, SIZE_MAX));
+    if (!opened.ok())
+      return opened.status();
+    queue->Attach(opened->get());
+    rpc.Add(partition, (*opened)->Handlers());
+    groups.push_back(*std::move(opened));
+  }
+  raft::RaftServer peers(raft::kMaxRaftFrame, rpc.Router());
   const auto& local = raft_listen->front();
   if (auto ec = peers.Listen(local.host, local.port, acceptor); ec)
     return absl::ErrnoToStatus(ec.value(), "Binding queue Raft listener");
@@ -1062,19 +1081,23 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
               << nats_address->host << ":" << nats_address->port;
   }
   LOG(INFO) << "Stream client I/O: Folly AsyncIoUringSocket / IoUringBackend on "
-            << listen->front().host << ":" << listen->front().port;
+            << listen->front().host << ":" << listen->front().port << ", " << groups.size()
+            << " partitions from " << options.partition;
 
   util::fb2::Done stopped;
   acceptor->TriggerOnBreakSignal([&] { stopped.Notify(); });
   acceptor->Run();
-  group.Start(pool->GetNextProactor());
+  for (auto& group : groups)
+    group->Start(pool->GetNextProactor());
   stopped.Wait();
   if (nats)
     nats->Stop();
   stream.Stop();
-  group.RequestStop();
+  for (auto& group : groups)
+    group->RequestStop();
   peers.Stop();
-  group.Join();
+  for (auto& group : groups)
+    group->Join();
   acceptor->Stop(true);
   acceptor->TriggerOnBreakSignal({});
   return absl::OkStatus();

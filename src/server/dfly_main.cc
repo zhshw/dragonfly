@@ -104,7 +104,9 @@ ABSL_FLAG(string, stream_nats_voters, "",
 ABSL_FLAG(string, stream_voters, "",
           "Stream client endpoints as id@host:port, separated by commas.");
 ABSL_FLAG(string, stream_queue_id, "", "Base64url queue UUID for the Stream partition.");
-ABSL_FLAG(uint32_t, stream_partition, 0, "Static Stream partition ID.");
+ABSL_FLAG(uint32_t, stream_partition, 0, "First static Stream partition ID.");
+ABSL_FLAG(uint32_t, stream_partitions, 1,
+          "Number of consecutive Stream partitions, each an independent Raft group.");
 ABSL_FLAG(uint32_t, stream_lease_ms, 30000, "Stream delivery lease in milliseconds.");
 ABSL_FLAG(uint32_t, stream_max_inflight, 1024, "Maximum outstanding delivery leases.");
 ABSL_FLAG(uint64_t, stream_max_log_bytes, 256 << 20, "Stream log admission budget in bytes.");
@@ -434,7 +436,8 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
          GetFlag(FLAGS_stream_nats_voters),
          {GetFlag(FLAGS_stream_enqueue_receipt_ms), GetFlag(FLAGS_stream_ack_receipt_ms),
           GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)},
-         *retry},
+         *retry,
+         GetFlag(FLAGS_stream_partitions)},
         pool, acceptor);
     if (!status.ok()) {
       LOG(ERROR) << status;

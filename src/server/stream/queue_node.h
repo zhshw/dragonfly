@@ -28,6 +28,7 @@ struct QueueOptions {
   std::string listen;
   std::string stream_voters;
   std::string queue_id;
+  // First partition ID. The process serves `partitions` consecutive IDs from it.
   uint32_t partition;
   uint32_t lease_ms;
   uint32_t max_inflight;
@@ -39,6 +40,7 @@ struct QueueOptions {
 
   // Applied once with a RetryPolicy record when it differs from the default.
   RetryPolicy retry;
+  uint32_t partitions = 1;
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);
