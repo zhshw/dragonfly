@@ -40,6 +40,8 @@
 
 关闭搜索并使用 GNU ld.bfd 时，110 个 Debug CTest 中有 107 个通过。`page_usage_stats_test`、`blocking_controller_test` 链接失败，`rdb_test` 的八个搜索恢复用例失败。这三项异常已在拆分前的 `b51f87ad` 上复现。
 
+在启用搜索的 Debug 构建中，`TestLeaseClockIgnoresWallClockSkew` 有一次从首次领取到换主后重投耗时 7.218 秒，超过用例的 7.2 秒上限。日志显示第 2 任期未选出 leader，第 3 任期选举成功。相同二进制单独连跑 5 次和随后整套测试中的该用例均通过，复验沿用原有时间上限。
+
 | 场景 | 通过条件 |
 | --- | --- |
 | Redis Raft 旧数据与协议 | 用旧版 Redis Raft 生成有已确认写入、slot 归属和快照的目录，以新版原盘重启，核对 `GET`、条件写、`WAIT`、`CLUSTER SLOTS`、`MOVED`、冻结期 `TRYAGAIN` 和迁槽后恢复。在相关读取方尚未升级时，新队列记录不得进入共享日志。[现有 KV 进程用例](../../../tests/integration/raft_data_group_test.py) |
