@@ -46,6 +46,7 @@
 - [x] **按分区分发 Raft RPC。** 一个 `RaftServer` 按请求的 partition 转给对应组。未知分区返回错误，不影响其他组。
 - [x] **按分区分发客户端请求。** Stream 和 NATS 监听把请求交给 `resource.partition` 对应的组。`INFO` 返回该分区的 leader。各组 leader 可以在不同节点。
 - [ ] **slot 归属。** 路由键按 `{...}` 标签算 slot。分区状态机记录拥有的 slot 和 generation，回执记下 slot。入队校验归属，不属于本分区返回 `MOVED`。静态参数把 16384 个 slot 均分给 N 个分区。
+- [ ] **partition() 映射。** 解析 `{{partition(N, i...)}}`，选中的 token 作为路由键，经 slot 表得到分区，改写后的 subject 带入队时的分区号。N 只用于初始均分 slot。
 - [ ] **NATS 多分区。** 发布按 `KeySlot(Nats-Msg-Id)` 选分区，leader 不在本节点时服务端转发。拉取合并各分区，回执 subject 带分区号。
 - [ ] **controller 目录。** 复用 KV 的元数据日志和 `ctl:req:` 幂等请求，新增队列和分区组记录。controller 换主后重放同一请求不重复建组。
 - [ ] **slot 迁移。** `Freeze`、`ImportReceipts`、`Drained`、`Unfence`、`Release` 记录，controller 按 KV 的迁移状态机推进。分区按 slot 统计未终结消息数。
@@ -58,6 +59,7 @@
 | 故障隔离 | 停掉一个分区 leader 所在节点，其他节点上的分区不中断，故障分区选出新 leader 后继续。 |
 | 未知分区 | 请求不存在的分区返回 `UNKNOWN_PARTITION`，Raft RPC 带未知分区被拒绝。 |
 | controller 换主 | 建队列期间终止 controller，重放相同请求，组身份和分区数不变。 |
+| partition() 映射 | 配置 `work.{{partition(4,1)}}.>`，同一 token 的消息进同一分区，subject 带分区号。迁移该 slot 后新消息带新分区号，按 `work.<p>.>` 订阅的 consumer 仍按入队顺序收到。 |
 | 标签绑定 | 同一 `{tag}` 的不同 subject 和不同 `Nats-Msg-Id` 都进同一分区，按入队顺序领取。不同标签分散到各分区。 |
 | slot 迁移 | 迁移期间用同一个 `Nats-Msg-Id` 反复重试，切换后得到原序号，消息只入队一次。冻结期间其他 slot 照常入队，原分区的旧消息照常领取。 |
 | 迁移保序 | 迁移前后对同一 tag 持续入队，记录全部投递顺序，与入队顺序一致。P 中留一条租约未结的消息，确认 Q 在它终结之前不投递该 slot。 |

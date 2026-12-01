@@ -5,7 +5,7 @@
 ## 原则
 
 - **只有一套动态分区。** 分区的增减和迁移只通过 slot 表完成。不再引入按 subject 前缀绑定分区、按日期建组之类的第二套机制。按日期或其他维度组织消息，由业务写进路由键的 `{tag}`。
-- **兼容 nats.go，不复刻 JetStream。** 目标是 nats.go 的现有调用不改即可工作。JetStream 的账户映射、多 stream、`partition()` 写法等服务端特性不实现。
+- **兼容 nats.go，不复刻 JetStream。** 目标是 nats.go 的现有调用不改即可工作。JetStream 的 `partition()` 映射写法也支持，但它只用来选路由键，分区仍由 slot 表决定，见下方 [partition() 映射](#partition-映射)。
 - **性能不退化。** 单分区的入队、领取、ACK 路径与现在相同。多分区时每个分区的吞吐和延迟不低于单分区，见下方性能要求。
 
 ## 原理
@@ -28,6 +28,25 @@ slot 方案是两级映射，和 Redis Cluster 相同：
 | `PUB work.tasks.{order-42}.shipped` | `{order-42}.shipped` | `order-42`，与上一条同 slot |
 | `PUB work.tasks`，带 `Nats-Msg-Id: a1` | `a1` | `a1` |
 | ENQUEUE，路由键 `user:{7}:mail` | `user:{7}:mail` | `7` |
+
+## partition() 映射
+
+NATS 的 `{{partition(N, i, j...)}}` 取 subject 第 i、j 个通配符 token，算 `FNV-1a % N` 得到分区号。这里保留写法，换掉计算：
+
+```text
+work.*.*  ->  work.{{partition(4,1)}}.{{wildcard(1)}}.{{wildcard(2)}}
+
+第 1 个通配符 token --CRC16 & 16383--> slot --slot 表--> 分区 p
+改写后的 subject：work.p.<token1>.<token2>
+```
+
+- **选出的 token 就是路由键。** 多个下标时按顺序拼接，和 NATS 一样。键里有 `{tag}` 时仍按 tag 算 slot。
+- **N 只决定初始布局。** 建队列时把 16384 个 slot 均分给 N 个分区。之后增减分区、迁移热点都改 slot 表，映射配置不用改。
+- **改写后的分区号取入队时的 slot 归属。** 消息落盘时的 subject 带当时的分区号。slot 迁到新分区后，新消息的 subject 带新分区号，旧消息保持原样。
+- **按分区订阅也保序。** 客户端用 `work.2.>` 这类过滤只读一个分区时，迁移仍按排空规则：新分区要等原分区把该 slot 排空后才投递，同一个键不会被两个分区同时投递。迁移后这个键的新消息由订阅新分区的 consumer 收到，原分区的 consumer 不再收到它，这与 NATS 改映射后的行为相同。不按分区过滤、直接订阅 `work.>` 的 consumer 不受影响。
+- **与 NATS 的差别。** 同一个键算出的分区号和 NATS 不同，因为哈希换成了 CRC16 加查表。分区号由服务端计算，客户端只看改写后的 subject，nats.go 不受影响。只有在客户端自己按 FNV-1a 预先算分区号的应用才需要调整。
+
+这样 `partition()` 只是从 subject 里取路由键的一种写法，和 `{tag}`、`Nats-Msg-Id` 走同一张 slot 表，没有第二套分区机制。
 
 ## 比较口径
 
