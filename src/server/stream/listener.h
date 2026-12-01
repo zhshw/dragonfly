@@ -20,7 +20,7 @@ class Listener {
   using Reply = std::function<void(std::string)>;
   using Handler = std::function<bool(Request, std::shared_ptr<const std::atomic_bool>, Reply)>;
 
-  Listener(std::string credential, Handler handler);
+  Listener(std::string credential, Handler handler, std::string admin_credential = {});
   Listener(std::string credential, Handler handler, const NatsConfig& nats);
   ~Listener();
   std::error_code Listen(const std::string& host, uint16_t port);

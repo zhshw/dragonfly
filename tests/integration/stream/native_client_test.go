@@ -21,6 +21,9 @@ const (
 	ackOp
 	nackOp
 	failedOp
+	enqueueKeyOp
+	forwardNATSOp
+	moveSlotOp
 )
 
 const (
@@ -58,6 +61,7 @@ type streamInfo struct {
 	ready      bool
 	leader     string
 	readyCount uint64
+	inflight   uint64
 }
 
 func frame(op uint16, correlation uint64, payload []byte) []byte {
@@ -69,19 +73,23 @@ func frame(op uint16, correlation uint64, payload []byte) []byte {
 }
 
 func dialStream(address string, queue [16]byte, timeout time.Duration) (*streamClient, error) {
+	return dialStreamAs(address, queue, timeout, "stream", password)
+}
+
+func dialStreamAs(address string, queue [16]byte, timeout time.Duration, user, credential string) (*streamClient, error) {
 	conn, err := net.DialTimeout("tcp4", address, timeout)
 	if err != nil {
 		return nil, err
 	}
 	client := &streamClient{Conn: conn, resource: be.AppendUint32(queue[:], 0), next: 2, timeout: timeout}
-	if err := client.handshake(); err != nil {
+	if err := client.handshake(user, credential); err != nil {
 		conn.Close()
 		return nil, err
 	}
 	return client, nil
 }
 
-func (c *streamClient) handshake() error {
+func (c *streamClient) handshake(user, credential string) error {
 	body := be.AppendUint16(nil, 1)
 	body = be.AppendUint16(body, 1)
 	body = be.AppendUint32(body, maxFrame)
@@ -101,8 +109,8 @@ func (c *streamClient) handshake() error {
 		be.Uint16(r.body[6:]) != 4 || be.Uint32(r.body[8:]) != 5000 {
 		return fmt.Errorf("unexpected HELLO reply: %+v", r)
 	}
-	auth := append(be.AppendUint16(nil, 6), "stream"...)
-	auth = append(be.AppendUint32(auth, uint32(len(password))), password...)
+	auth := append(be.AppendUint16(nil, uint16(len(user))), user...)
+	auth = append(be.AppendUint32(auth, uint32(len(credential))), credential...)
 	r, err = c.call(authOp, auth)
 	if err == nil && (r.code != ok || len(r.body) != 0) {
 		err = fmt.Errorf("unexpected AUTH reply: %+v", r)
@@ -166,6 +174,7 @@ func (c *streamClient) info() (streamInfo, error) {
 		ready:      r.body[25] == 1,
 		leader:     fmt.Sprintf("%s:%d", r.body[28:hostEnd], be.Uint16(r.body[hostEnd:])),
 		readyCount: be.Uint64(r.body[hostEnd+22:]),
+		inflight:   be.Uint64(r.body[hostEnd+30:]),
 	}, nil
 }
 

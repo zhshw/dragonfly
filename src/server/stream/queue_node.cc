@@ -4,6 +4,7 @@
 
 #include "server/stream/queue_node.h"
 
+#include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 #include <openssl/rand.h>
 #include <unistd.h>
@@ -19,8 +20,10 @@
 #include "server/cluster/raft/quorum/fetch_replication.h"
 #include "server/cluster/raft/runtime/group.h"
 #include "server/cluster/raft/transport/raft_listener.h"
+#include "server/stream/credit_exchange.h"
 #include "server/stream/listener.h"
 #include "server/stream/nats_session.h"
+#include "server/stream/partition_router.h"
 #include "server/stream/partition_rpc.h"
 #include "server/stream/queue_snapshot.h"
 #include "server/stream/queue_state.h"
@@ -125,14 +128,12 @@ struct Delivery {
   FailReason reason{};
 };
 
-// Body reads for a TAKE, or for a FAILED page when `failed` is set. A FAILED page replies
-// once the bodies are read and appends no record.
+// TAKE, FAILED and sequence lookups read committed bodies. Only TAKE appends a lease.
 struct Take {
   int32_t term;
   uint64_t generation;
   ClientRequest client;
   vector<Delivery> deliveries;
-  bool failed = false;
   uint64_t next_position = 0;
   size_t read_index = 0;
   bool read_pending = false;
@@ -142,12 +143,20 @@ struct Take {
 class Queue {
  public:
   Queue(QueuePolicy policy, ReceiptPolicy receipts, optional<RetryPolicy> retry, string cluster_id,
-        raft::VoterConnections addresses)
-      : state_(policy),
+        raft::VoterConnections addresses, PartitionSlots* slots, CreditExchange* exchange,
+        util::fb2::EventCount* changed)
+      : slots_(slots),
+        exchange_(exchange),
+        changed_(changed),
+        state_(policy),
         configured_receipts_(receipts),
         configured_retry_(std::move(retry)),
         cluster_id_(std::move(cluster_id)),
         addresses_(std::move(addresses)) {
+  }
+
+  int32_t Leader() const {
+    return leader_.load(memory_order_relaxed);
   }
 
   void Attach(RaftGroup* group) {
@@ -169,7 +178,28 @@ class Queue {
       else
         historical_replay_.reset();
     }
-    return state_.Apply(log, hw);
+    auto status = state_.Apply(log, hw);
+    if (status.ok() && state_.initialized && IsDirectoryOwner() &&
+        published_layout_ != state_.layout.has_value()) {
+      slots_->Observe(state_.layout);
+      published_layout_ = state_.layout.has_value();
+    }
+    if (status.ok() && state_.layout) {
+      const auto& expires = state_.moves.exported_expiries;
+      slots_->moves.SetClock(state_.policy.resource.partition, state_.receipt_time,
+                             expires.empty() ? nullopt : optional{*expires.begin()});
+      if (published_move_revision_ != state_.moves.revision) {
+        published_move_revision_ = state_.moves.revision;
+        slots_->moves.Publish(state_);
+      }
+    }
+    if (status.ok() && state_.layout && state_.credits.revision != published_credit_revision_) {
+      published_credit_revision_ = state_.credits.revision;
+      exchange_->Publish(state_.policy.resource.partition, state_.credits);
+    }
+    if (status.ok() && changed_)
+      changed_->notifyAll();
+    return status;
   }
 
   absl::Status ValidateSnapshot(const raft::SnapshotWriter& writer) const {
@@ -193,6 +223,10 @@ class Queue {
   }
 
  private:
+  bool IsDirectoryOwner() const {
+    return state_.policy.resource.partition == slots_->configured().first;
+  }
+
   enum class Admission { kAdded, kReplied, kDeferred };
 
   optional<TimePoint> Drive(RaftGroup::State raft_state, bool unavailable);
@@ -203,11 +237,16 @@ class Queue {
   void Propose(RaftGroup::State state, string value);
   Admission PlanEnqueue(RaftGroup::State state, ClientRequest* client, uint64_t receipt_now,
                         Plan* plan);
+  Admission PlanMove(ClientRequest* client, Plan* plan);
   Admission PlanSettle(ClientRequest* client, uint64_t receipt_now, uint64_t lease_now, Plan* plan);
-  bool Deliverable(uint64_t lease_now) const;
+  bool Eligible(uint64_t sequence, uint32_t bucket) const;
+  bool Deliverable(uint64_t lease_now, uint32_t bucket) const;
   void StartTake(RaftGroup::State state, ClientRequest client, uint64_t lease_now);
   void StartFailed(RaftGroup::State state, ClientRequest client);
-  void ReplyFailed();
+  void ReplyRead();
+  void StartGet(RaftGroup::State state, ClientRequest client);
+  string Describe(const Request& request) const;
+  uint64_t Visible(uint64_t sequence, bool partitioned) const;
   bool ReadTake(RaftGroup::State state, bool leader);
   void PlanLease(Plan* plan, uint64_t lease_now);
   void Expire(RaftGroup::State state, uint64_t now_ms);
@@ -215,6 +254,15 @@ class Queue {
   absl::StatusOr<bool> Compact(RaftGroup::State state, int64_t hw);
   absl::StatusOr<uint64_t> StorageBytes(const raft::PartitionLog& log);
 
+  // The scan only repeats on a credit transfer, a returned lease, or a new leadership term.
+  optional<tuple<uint64_t, size_t, int32_t>> credit_scan_;
+  uint64_t published_credit_revision_ = 0;
+  uint64_t published_move_revision_ = 0;
+  optional<bool> published_layout_;
+  PartitionSlots* const slots_;
+  CreditExchange* const exchange_;
+  util::fb2::EventCount* const changed_;
+  atomic<int32_t> leader_{-1};
   QueueState state_;
   const ReceiptPolicy configured_receipts_;
   const optional<RetryPolicy> configured_retry_;
@@ -239,8 +287,8 @@ class Queue {
 
     // Set while the background thread builds the snapshot file. The image stays unchanged.
     bool building = false;
-    optional<absl::Status> built;
-    optional<PendingQueueSnapshot> snapshot;
+    optional<absl::Status> built = {};
+    optional<PendingQueueSnapshot> snapshot = {};
     int64_t planned_us = 0;
   };
   optional<HistoricalReplay> historical_replay_;
@@ -422,13 +470,55 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
                                     uint64_t receipt_now, Plan* plan) {
   const auto& request = client->request;
   auto value = EncodeEnqueue(request);
+  constexpr uint64_t kSequenceLimit = uint64_t{1} << 48;
+  auto matches = [&](const auto& digest, bool legacy) {
+    if (!legacy || request.slot == kSlotCount)
+      return digest == Digest(value);
+    if (request.subject != "work.tasks" || !request.nats_metadata)
+      return false;
+    Request old{};
+    old.request_id = request.request_id;
+    old.messages = request.messages;
+    return digest == Digest(EncodeEnqueue(old));
+  };
+  auto visible = [&](uint64_t seq) {
+    return request.partitioned_nats ? (uint64_t(request.resource.partition) << 48) | seq : seq;
+  };
+  if (request.slot != kSlotCount && state_.layout) {
+    const auto owner = state_.moves.LocalOwner(*state_.layout, request.slot);
+    if (state_.moves.Frozen(request.slot) || owner.partition != request.resource.partition ||
+        owner.generation != request.generation) {
+      client->reply(ErrorPayload(Code::kTryAgain, "Queue slot transition in progress"));
+      return Admission::kReplied;
+    }
+    auto table = state_.moves.receipts.find(request.slot);
+    if (table != state_.moves.receipts.end()) {
+      auto it = table->second.find(request.request_id);
+      if (it != table->second.end()) {
+        const auto& r = it->second;
+        uint64_t seq =
+            request.partitioned_nats && !r.legacy ? (uint64_t(r.origin) << 48) | r.first : r.first;
+        client->reply(
+            matches(r.digest, r.legacy)
+                ? Sequences(seq, r.count, request.nats_metadata ? optional{true} : nullopt)
+                : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
+        return Admission::kReplied;
+      }
+    }
+  }
   auto existing = state_.enqueues.find(request.request_id);
   if (existing != state_.enqueues.end()) {
     const auto& r = existing->second;
-    client->reply(
-        r.digest == Digest(value)
-            ? Sequences(r.first, r.count, request.nats_metadata ? optional{true} : nullopt)
-            : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
+    client->reply(matches(r.digest, state_.Legacy(r.slot, r.first))
+                      ? Sequences(state_.Legacy(r.slot, r.first) ? r.first : visible(r.first),
+                                  r.count, request.nats_metadata ? optional{true} : nullopt)
+                      : ErrorPayload(Code::kIdempotencyConflict, "Request ID reused"));
+    return Admission::kReplied;
+  }
+
+  if ((state_.layout || request.partitioned_nats) &&
+      plan->next_sequence > kSequenceLimit - request.count) {
+    client->reply(ErrorPayload(Code::kQueueFull, "Partition sequence space exhausted"));
     return Admission::kReplied;
   }
 
@@ -438,6 +528,11 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   if (!state_.CanReserveReceipts(request.count, plan->enqueues.size(), plan->messages)) {
     client->reply(ErrorPayload(Code::kQueueFull, "Queue receipt budget reached"));
     return Admission::kReplied;
+  }
+  if (request.slot < kSlotCount && state_.layout) {
+    auto prefix = RecordValue(Record::kAssignedEnqueue);
+    Put(request.generation, &prefix);
+    value.insert(0, prefix);
   }
   if (state_.receipt_policy)
     Put(receipt_now, &value);
@@ -456,18 +551,59 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   }
   const auto budget = state_.policy.max_log_bytes;
   uint64_t scratch = (state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0) +
-                     state_.retry.SnapshotBudget();
+                     state_.retry.SnapshotBudget() +
+                     (state_.moves.revision ? state_.moves.SnapshotBytes() : 0);
   const uint64_t bytes = plan->bytes + value.size() + kRecordOverhead;
   if (*used > budget || bytes + reserved + kLogHeadroom + scratch > budget - *used) {
     client->reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
     return Admission::kReplied;
   }
-  auto success = Sequences(plan->next_sequence, request.count,
+  auto success = Sequences(visible(plan->next_sequence), request.count,
                            request.nats_metadata ? optional{false} : nullopt);
   plan->next_sequence += request.count;
   plan->messages += request.count;
   plan->enqueues.insert(request.request_id);
   plan->Add(std::move(value), {std::move(client->reply), std::move(success)});
+  return Admission::kAdded;
+}
+
+Queue::Admission Queue::PlanMove(ClientRequest* client, Plan* plan) {
+  const auto& r = client->request;
+  if (!IsDirectoryOwner() || !state_.layout || !slots_->Ready() ||
+      r.source < slots_->configured().first || r.target < slots_->configured().first ||
+      r.source - slots_->configured().first >= slots_->configured().count ||
+      r.target - slots_->configured().first >= slots_->configured().count) {
+    client->reply(ErrorPayload(Code::kBadRequest,
+                               "Move requires configured source, target and directory partition"));
+    return Admission::kReplied;
+  }
+  SlotMove move{r.request_id, r.slot, r.source, r.target, r.generation};
+  auto owner = state_.moves.Owner(*state_.layout, r.slot);
+  auto it = state_.moves.directory.find(move.id);
+  MovePhase phase = MovePhase::kStart;
+  if (it != state_.moves.directory.end()) {
+    if (it->second.move != move) {
+      client->reply(ErrorPayload(Code::kIdempotencyConflict, "Migration ID reused"));
+      return Admission::kReplied;
+    }
+    phase = it->second.phase;
+  } else if (state_.moves.active || owner.partition != r.source ||
+             owner.generation != r.generation) {
+    client->reply(ErrorPayload(Code::kTryAgain, "Migration in progress or stale expected owner"));
+    return Admission::kReplied;
+  }
+  auto result = StatusPayload(Code::kOk);
+  Put(static_cast<uint8_t>(phase), &result);
+  Put(owner.partition, &result);
+  Put(owner.generation, &result);
+  if (it != state_.moves.directory.end()) {
+    client->reply(std::move(result));
+    return Admission::kReplied;
+  }
+  if (plan->closed || !plan->values.empty())
+    return Admission::kDeferred;
+  plan->Add(MoveRecord(phase, move), {std::move(client->reply), std::move(result)});
+  plan->closed = true;
   return Admission::kAdded;
 }
 
@@ -541,14 +677,25 @@ void Queue::Expire(RaftGroup::State raft_state, uint64_t now_ms) {
   Propose(raft_state, std::move(value));
 }
 
-bool Queue::Deliverable(uint64_t lease_now) const {
-  return !state_.ready.empty() ||
-         (!state_.delayed.empty() && state_.delayed.begin()->first <= lease_now);
+bool Queue::Eligible(uint64_t sequence, uint32_t bucket) const {
+  if (bucket == kAllBuckets && state_.moves.local.empty())
+    return true;
+  const auto& message = state_.messages.at(sequence);
+  return (bucket == kAllBuckets || message.bucket == bucket) && !state_.moves.Fenced(message.slot);
+}
+
+bool Queue::Deliverable(uint64_t lease_now, uint32_t bucket) const {
+  if (bucket == kAllBuckets && state_.moves.local.empty())
+    return !state_.ready.empty() ||
+           (!state_.delayed.empty() && state_.delayed.begin()->first <= lease_now);
+  auto eligible = [&](uint64_t seq) { return Eligible(seq, bucket); };
+  return ranges::any_of(state_.ready, eligible) ||
+         ranges::any_of(state_.delayed,
+                        [&](const auto& d) { return d.first <= lease_now && eligible(d.second); });
 }
 
 void Queue::StartTake(RaftGroup::State state, ClientRequest client, uint64_t lease_now) {
-  size_t count =
-      min<size_t>(client.request.count, state_.policy.max_inflight - state_.leased.size());
+  size_t count = min<size_t>(client.request.count, state_.LeaseLimit() - state_.leased.size());
   uint32_t size = 4;
   const uint32_t fields =
       kDeliveryFields + (client.request.nats_metadata ? kNatsDeliveryFields : 0);
@@ -558,17 +705,21 @@ void Queue::StartTake(RaftGroup::State state, ClientRequest client, uint64_t lea
   for (auto [available_at, sequence] : state_.delayed) {
     if (available_at > lease_now || candidates.size() == count)
       break;
-    candidates.push_back(sequence);
+    if (Eligible(sequence, client.request.bucket))
+      candidates.push_back(sequence);
   }
   for (uint64_t sequence : state_.ready) {
     if (candidates.size() == count)
       break;
-    candidates.push_back(sequence);
+    if (Eligible(sequence, client.request.bucket))
+      candidates.push_back(sequence);
   }
   vector<Delivery> deliveries;
   for (uint64_t sequence : candidates) {
     const auto& message = state_.messages.at(sequence);
-    uint32_t required = size + fields + message.length;
+    const size_t subject_length = client.request.partitioned_nats ? message.subject_length : 0;
+    uint32_t required =
+        size + fields + message.length + subject_length + (client.request.partitioned_nats ? 6 : 0);
     if (required > client.request.max_response_bytes) {
       if (deliveries.empty()) {
         auto reply = ErrorPayload(Code::kResponseTooSmall, "First queue message exceeds budget");
@@ -586,7 +737,7 @@ void Queue::StartTake(RaftGroup::State state, ClientRequest client, uint64_t lea
       return;
     }
     size = required;
-    deliveries.push_back({sequence, token, message, string(message.length, '\0')});
+    deliveries.push_back({sequence, token, message, string(message.length + subject_length, '\0')});
   }
   take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
                      std::move(client), std::move(deliveries)});
@@ -624,12 +775,62 @@ void Queue::StartFailed(RaftGroup::State state, ClientRequest client) {
     next = it->first + 1;
   }
   take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
-                     std::move(client), std::move(deliveries), true, next});
+                     std::move(client), std::move(deliveries), next});
 }
 
-void Queue::ReplyFailed() {
+uint64_t Queue::Visible(uint64_t sequence, bool partitioned) const {
+  if (!partitioned || sequence < state_.legacy_end)
+    return sequence;
+  return (uint64_t(state_.policy.resource.partition) << 48) | sequence;
+}
+
+string Queue::Describe(const Request& request) const {
+  NatsState part;
+  if (state_.next_sequence > 1)
+    part.last = Visible(state_.next_sequence - 1, request.partitioned_nats);
+  for (const auto& [seq, message] : state_.messages) {
+    if (request.bucket != kAllBuckets && request.bucket != message.bucket)
+      continue;
+    ++part.messages;
+    part.bytes += message.length;
+    part.leased += message.expires_at != 0;
+    if (!part.first)
+      part.first = Visible(seq, request.partitioned_nats);
+  }
+  auto reply = StatusPayload(Code::kOk);
+  part.Encode(&reply);
+  return reply;
+}
+
+void Queue::StartGet(RaftGroup::State state, ClientRequest client) {
+  const uint64_t visible = client.request.from;
+  const uint64_t seq =
+      client.request.partitioned_nats ? visible & ((uint64_t{1} << 48) - 1) : visible;
+  auto it = state_.messages.find(seq);
+  if (it == state_.messages.end() || Visible(seq, client.request.partitioned_nats) != visible) {
+    client.reply(ErrorPayload(Code::kOutOfRange, "Message not found"));
+    return;
+  }
+  const auto& m = it->second;
+  vector<Delivery> deliveries{{visible, {}, m, string(m.length + m.subject_length, '\0')}};
+  take_.emplace(Take{state.election.state().election.epoch, state.log.content_generation(),
+                     std::move(client), std::move(deliveries)});
+}
+
+void Queue::ReplyRead() {
   auto& take = *take_;
   auto reply = StatusPayload(Code::kOk);
+  if (take.client.request.op == Op::kGetMessage) {
+    const auto& d = take.deliveries.front();
+    const string_view bytes = d.body;
+    Put(d.sequence, &reply);
+    Put(d.message.enqueued_ms, &reply);
+    PutString(bytes.substr(0, d.message.subject_length), &reply);
+    PutBlob(bytes.substr(d.message.subject_length), &reply);
+    take.client.reply(std::move(reply));
+    take_.reset();
+    return;
+  }
   Put(take.next_position, &reply);
   Put<uint16_t>(take.deliveries.size(), &reply);
   for (const auto& delivery : take.deliveries) {
@@ -666,9 +867,11 @@ bool Queue::ReadTake(RaftGroup::State state, bool leader) {
       continue;
     }
     auto dest = span(delivery.body).subspan(delivery.received);
-    auto extent =
-        state.log.OpenReadExtent(delivery.message.offset, state_.applied,
-                                 delivery.message.body_offset + delivery.received, dest.size());
+    auto extent = state.log.OpenReadExtent(delivery.message.offset, state_.applied,
+                                           delivery.message.body_offset -
+                                               (delivery.body.size() - delivery.message.length) +
+                                               delivery.received,
+                                           dest.size());
     if (!extent.ok()) {
       take.client.reply(ErrorPayload(Code::kUnavailable, "Committed queue body is unavailable"));
       take_.reset();
@@ -708,15 +911,22 @@ void Queue::PlanLease(Plan* plan, uint64_t lease_now) {
   for (const auto& delivery : take.deliveries) {
     Put(delivery.sequence, &value);
     PutId(delivery.token, &value);
-    Put(delivery.sequence, &reply);
+    const uint64_t sequence = Visible(delivery.sequence, take.client.request.partitioned_nats);
+    Put(sequence, &reply);
     PutId(delivery.token, &reply);
     Put(delivery.message.attempt + 1, &reply);
     Put(wall_deadline, &reply);
-    PutBlob(delivery.body, &reply);
+    const string_view bytes = delivery.body;
+    const size_t subject_size = bytes.size() - delivery.message.length;
+    PutBlob(bytes.substr(subject_size), &reply);
     if (take.client.request.nats_metadata) {
       Put(delivery_sequence++, &reply);
       Put(delivery.message.enqueued_ms, &reply);
       Put<uint64_t>(state_.ReadyCount() - count, &reply);
+      if (take.client.request.partitioned_nats) {
+        Put(state_.policy.resource.partition, &reply);
+        PutString(bytes.substr(0, subject_size), &reply);
+      }
     }
   }
   plan->lease = true;
@@ -727,6 +937,12 @@ void Queue::PlanLease(Plan* plan, uint64_t lease_now) {
 optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) {
   const auto now = steady_clock::now();
   const auto& election = raft_state.election.state();
+  const auto leader_id = unavailable ? -1 : election.election.leader_id.value_or(-1);
+  if (leader_.load(memory_order_relaxed) != leader_id) {
+    leader_.store(leader_id, memory_order_relaxed);
+    if (changed_)
+      changed_->notifyAll();
+  }
   const auto hw = raft_state.replication.HighWatermark();
   bool leader = !unavailable && election.role == raft::QuorumRole::kLeader;
   const bool applied = hw && *hw == state_.applied;
@@ -756,6 +972,19 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     if (compact_retry_)
       wake_at(*compact_retry_);
   }
+  // An existing single-partition NATS publish omitted the original routing key. A split
+  // keeps those slots on the original group until a move copies receipts and drains old work.
+  const bool needs_layout = slots_->Managed() && !state_.layout;
+  const bool legacy_history =
+      IsDirectoryOwner() && needs_layout &&
+      (!state_.messages.empty() || !state_.enqueues.empty() || !state_.failed.empty());
+  const auto binding = needs_layout && !IsDirectoryOwner() ? slots_->Committed() : nullopt;
+  const uint32_t initial_credits =
+      (binding ? *binding : slots_->configured()).InitialCredits(state_.policy.resource.partition);
+  const bool activate_layout = needs_layout &&
+                               (legacy_history || state_.leased.size() <= initial_credits) &&
+                               (IsDirectoryOwner() || binding.has_value());
+  const bool routing_ready = slots_->Ready() && !needs_layout;
   const bool activate_receipts = configured_receipts_.Valid() && !state_.receipt_policy;
   const bool activate_retry = configured_retry_ && !state_.retry_configured;
   const bool ready =
@@ -799,16 +1028,83 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
 
   // Body reads use committed bytes and continue while a batch is in flight.
   auto read = [&] {
-    if (take_ && ReadTake(raft_state, leader) && take_->failed)
-      ReplyFailed();
+    if (take_ && ReadTake(raft_state, leader) && take_->client.request.op != Op::kTake)
+      ReplyRead();
   };
   read();
 
+  optional<string> move_record;
+  if (can_append() && state_.layout && routing_ready && !take_) {
+    move_record = slots_->moves.Next(state_, [&](uint64_t extra) {
+      auto used = StorageBytes(raft_state.log);
+      const auto budget = state_.policy.max_log_bytes;
+      const uint64_t scratch =
+          (state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0) +
+          state_.retry.SnapshotBudget() +
+          (state_.moves.revision ? state_.moves.SnapshotBytes() : 0);
+      const uint64_t control =
+          state_.messages.size() * state_.retry.max_attempts * kControlBytesPerAttempt;
+      return used.ok() && *used < budget &&
+             scratch + control + extra + kLogHeadroom <= budget - *used;
+    });
+    if (!move_record) {
+      for (const auto& [origin, expiry] : state_.moves.next_expiry) {
+        auto clock = slots_->moves.Clock(origin);
+        if (clock >= expiry) {
+          move_record = RecordValue(Record::kPruneMovedReceipts);
+          Put(origin, &*move_record);
+          Put(clock, &*move_record);
+          break;
+        }
+      }
+    }
+  }
+  optional<CreditTransfer> transfer;
+  if (can_append() && state_.layout && routing_ready && !take_) {
+    auto revision = make_tuple(exchange_->changes(), state_.leased.size(), election.election.epoch);
+    const auto free = state_.LeaseLimit() - state_.leased.size();
+    if (credit_scan_ != revision) {
+      transfer = exchange_->Next(state_.policy.resource.partition, state_.credits, free);
+      if (!transfer)
+        credit_scan_ = revision;
+    }
+    if (!transfer && free == 0 && !state_.credits.requested) {
+      auto pull = ranges::find_if(waiting_, [&](const auto& c) {
+        return c.request.op == Op::kTake && !c.closed->load() &&
+               Deliverable(lease_now, c.request.bucket);
+      });
+      if (pull != waiting_.end()) {
+        transfer = CreditTransfer{CreditOp::kRequest, state_.policy.resource.partition,
+                                  uint64_t(raft_state.log.End().end_offset + 1),
+                                  min<uint32_t>(pull->request.count, state_.policy.max_inflight)};
+      }
+    }
+  }
   bool maintenance = false;
   if (can_append()) {
     maintenance = true;
     if (!state_.initialized) {
       Propose(raft_state, state_.Initialization());
+    } else if (activate_layout) {
+      auto value = RecordValue(Record::kPartitionLayout);
+      if (IsDirectoryOwner()) {
+        auto initial = slots_->configured();
+        if (legacy_history)
+          initial.count = 1;
+        initial.Encode(&value);
+      } else {
+        binding->Encode(&value);
+      }
+      Propose(raft_state, std::move(value));
+    } else if (move_record) {
+      Propose(raft_state, std::move(*move_record));
+    } else if (transfer) {
+      auto value = RecordValue(Record::kLeaseCredits);
+      transfer->Encode(&value);
+      Plan credits;
+      credits.lease = true;
+      credits.Add(std::move(value), {});
+      Propose(raft_state, std::move(credits));
     } else if (activate_receipts) {
       auto policy = RecordValue(Record::kReceiptPolicy);
       configured_receipts_.Encode(&policy);
@@ -847,8 +1143,8 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   Plan plan;
   plan.next_sequence = state_.next_sequence;
   auto plan_lease = [&] {
-    if (writable && take_ && !take_->failed && !plan.lease && ReadTake(raft_state, leader) &&
-        plan.Fits(12 + take_->deliveries.size() * 24))
+    if (writable && take_ && take_->client.request.op == Op::kTake && !plan.lease &&
+        ReadTake(raft_state, leader) && plan.Fits(12 + take_->deliveries.size() * 24))
       PlanLease(&plan, lease_now);
   };
   plan_lease();
@@ -863,18 +1159,22 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     if (request.resource != state_.policy.resource) {
       reply = ErrorPayload(Code::kUnknownPartition, "Unknown queue partition");
     } else if (request.op == Op::kInfo) {
-      reply = Info(raft_state, ready);
+      reply = Info(raft_state, ready && routing_ready);
     } else if (unavailable) {
       reply = ErrorPayload(Code::kUnavailable, "Queue partition unavailable");
     } else if (!leader) {
       reply = Redirect(raft_state);
+    } else if ((request.partitioned_nats || request.nats_metadata || request.generation ||
+                (slots_->Managed() && request.op == Op::kTake)) &&
+               !routing_ready) {
+      reply = ErrorPayload(Code::kUnavailable, "Queue routing layout is not ready");
     } else if (!ready) {
       reply = ErrorPayload(Code::kUnavailable, "Queue partition is recovering");
     }
     if (!reply && request.op == Op::kTake) {
       // A Lease in flight is not yet applied, so its messages still appear Ready.
-      if (!take_ && (!pending_ || !pending_->lease) && !plan.lease && Deliverable(lease_now) &&
-          state_.leased.size() < state_.policy.max_inflight) {
+      if (!take_ && (!pending_ || !pending_->lease) && !plan.lease &&
+          Deliverable(lease_now, request.bucket) && state_.leased.size() < state_.LeaseLimit()) {
         auto candidate = std::move(client);
         it = waiting_.erase(it);
         StartTake(raft_state, std::move(candidate), lease_now);
@@ -885,20 +1185,30 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       if (client.wait_until <= now) {
         reply = StatusPayload(Code::kOk);
         Put<uint16_t>(0, &*reply);
+        if (request.partitioned_nats && !state_.delayed.empty()) {
+          const auto due = state_.delayed.begin()->first;
+          Put<uint32_t>(min<uint64_t>(kMaxWaitMs, due - min(lease_now, due)), &*reply);
+        }
       }
-    } else if (!reply && request.op == Op::kFailed) {
+    } else if (!reply && (request.op == Op::kStreamInfo || request.op == Op::kConsumerInfo)) {
+      reply = Describe(request);
+    } else if (!reply && (request.op == Op::kGetMessage || request.op == Op::kFailed)) {
       // A page is read from the applied state of the current leader and appends no record.
       if (!take_) {
         auto candidate = std::move(client);
         it = waiting_.erase(it);
-        StartFailed(raft_state, std::move(candidate));
+        if (candidate.request.op == Op::kGetMessage)
+          StartGet(raft_state, std::move(candidate));
+        else
+          StartFailed(raft_state, std::move(candidate));
         read();
         continue;
       }
     } else if (!reply && writable) {
-      auto admission = request.op == Op::kEnqueue
-                           ? PlanEnqueue(raft_state, &client, receipt_now, &plan)
-                           : PlanSettle(&client, receipt_now, lease_now, &plan);
+      auto admission =
+          request.op == Op::kEnqueue    ? PlanEnqueue(raft_state, &client, receipt_now, &plan)
+          : request.op == Op::kMoveSlot ? PlanMove(&client, &plan)
+                                        : PlanSettle(&client, receipt_now, lease_now, &plan);
       if (admission != Admission::kDeferred) {
         it = waiting_.erase(it);
         continue;
@@ -935,6 +1245,8 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   if (leader && !state_.delayed.empty() &&
       ranges::any_of(waiting_, [](const auto& c) { return c.request.op == Op::kTake; }))
     wake_lease(state_.delayed.begin()->first);
+  if (needs_layout && !IsDirectoryOwner() && !slots_->Ready())
+    wake_at(now + milliseconds(25));
   return next;
 }
 
@@ -1000,7 +1312,18 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
       nats_urls.push_back(absl::StrCat(endpoint.host, ":", endpoint.port));
     }
   }
-  if (options.credential.empty() || options.credential.size() > 1024 || options.partitions == 0 ||
+  shared_ptr<const SubjectMapping> mapping;
+  if (!options.nats_mapping.empty()) {
+    auto parsed = SubjectMapping::Parse(options.nats_mapping);
+    if (!parsed.ok())
+      return parsed.status();
+    mapping = make_shared<SubjectMapping>(*std::move(parsed));
+  }
+  if (options.bucket_consumers && !mapping)
+    return absl::InvalidArgumentError("Bucket consumers require a partition() subject mapping");
+  if (((options.partitions > 1 || mapping || options.tags != LockTagOptions{}) &&
+       uint64_t(options.partition) + options.partitions > 65536) ||
+      options.credential.empty() || options.credential.size() > 1024 || options.partitions == 0 ||
       options.partitions > kMaxPartitions ||
       options.partition > uint32_t(INT32_MAX) - (options.partitions - 1) ||
       options.lease_ms < 100 || options.lease_ms > 3600000 || options.max_inflight == 0 ||
@@ -1025,30 +1348,87 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
 
   // Every partition is an independent Raft group with its own directory, log and owner. The
   // Raft, Stream and NATS listeners are shared and route each request by its partition.
+  // Old ACK addresses, message sequences and outstanding credit grants reference the
+  // original group even after all its slots move away. Keep every existing group open.
+  const string prefix = absl::StrCat(raft::kQueueTopic, "-");
+  optional<uint32_t> oldest;
+  error_code dir_error;
+  filesystem::directory_iterator entries(options.dir, dir_error);
+  for (auto it = entries; !dir_error && it != filesystem::directory_iterator{};
+       it.increment(dir_error)) {
+    const string name = it->path().filename().string();
+    uint32_t id;
+    if (name.starts_with(prefix) &&
+        absl::SimpleAtoi(string_view(name).substr(prefix.size()), &id)) {
+      if (id >= options.partition && id - options.partition >= options.partitions)
+        return absl::FailedPreconditionError(
+            absl::StrCat("Configured range omits existing queue partition ", id));
+      oldest = min(oldest.value_or(id), id);
+    }
+  }
+  if (dir_error)
+    return absl::ErrnoToStatus(dir_error.value(), "Reading queue partition directories");
+  if (oldest && *oldest != options.partition)
+    return absl::FailedPreconditionError(
+        "First queue partition differs from the existing directory");
+  auto slots = make_unique<PartitionSlots>(
+      PartitionLayout{options.partition, options.partitions, options.nats_mapping,
+                      options.max_inflight, options.bucket_consumers, options.tags});
+  CreditExchange exchange(options.partition, options.partitions);
+  util::fb2::EventCount changed;
   map<uint32_t, unique_ptr<Queue>> queues;
   for (uint32_t i = 0; i < options.partitions; ++i) {
     auto partition_policy = policy;
     partition_policy.resource.partition = options.partition + i;
     queues.emplace(partition_policy.resource.partition,
                    make_unique<Queue>(partition_policy, options.receipts, retry, options.cluster_id,
-                                      *addresses));
+                                      *addresses, slots.get(), &exchange,
+                                      slots->Managed() ? &changed : nullptr));
   }
+
   auto submit = [&](Request request, auto closed, Listener::Reply reply) {
     auto queue = queues.find(request.resource.partition);
     if (queue == queues.end() || request.resource.queue != policy.resource.queue) {
       reply(ErrorPayload(Code::kUnknownPartition, "Unknown queue partition"));
       return true;
     }
+    if (request.op == Op::kEnqueue && request.generation != 0) {
+      if (!slots->Ready()) {
+        reply(ErrorPayload(Code::kUnavailable, "Queue routing layout is not ready"));
+        return true;
+      }
+      request.slot = slots->Slot(request);
+      const auto route = slots->Lookup(request.slot);
+      if (request.resource.partition != route.partition || request.generation != route.generation) {
+        auto response = ErrorPayload(Code::kMoved, "Slot ownership changed");
+        Put(route.partition, &response);
+        Put(route.generation, &response);
+        reply(std::move(response));
+        return true;
+      }
+    }
     return queue->second->Submit(std::move(request), std::move(closed), std::move(reply));
   };
-  Listener stream(options.credential, submit);
+  Listener stream(options.credential, submit, std::move(options.admin_credential));
 
-  // NATS clients see one stream backed by the first partition.
+  unique_ptr<PartitionRouter> router;
   optional<Listener> nats;
-  if (nats_address)
-    nats.emplace(std::move(options.credential), submit,
+  if (nats_address) {
+    Listener::Handler handler = submit;
+    if (slots->Managed()) {
+      auto leader = [&](uint32_t partition) { return queues.at(partition)->Leader(); };
+      router = make_unique<PartitionRouter>(policy.resource, options.partitions, options.node_id,
+                                            *slots, *addresses, options.credential,
+                                            pool->GetNextProactor(), &changed, leader, submit);
+      handler = [&](Request req, auto closed, Listener::Reply reply) {
+        return router->Submit(std::move(req), std::move(closed), std::move(reply));
+      };
+    }
+    nats.emplace(std::move(options.credential), std::move(handler),
                  NatsConfig{policy.resource, policy.lease_ms, policy.max_inflight,
-                            std::move(nats_urls), max_deliver});
+                            std::move(nats_urls), max_deliver, options.partitions, mapping,
+                            options.bucket_consumers, slots->Managed()});
+  }
   vector<unique_ptr<RaftGroup>> groups;
   PartitionRpc rpc;
   for (auto& [partition, queue] : queues) {
@@ -1063,6 +1443,12 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
     rpc.Add(partition, (*opened)->Handlers());
     groups.push_back(*std::move(opened));
   }
+  auto wake_groups = [&groups] {
+    for (auto& group : groups)
+      group->WakeData();
+  };
+  exchange.SetWake(wake_groups);
+  slots->moves.SetWake(wake_groups);
   raft::RaftServer peers(raft::kMaxRaftFrame, rpc.Router());
   const auto& local = raft_listen->front();
   if (auto ec = peers.Listen(local.host, local.port, acceptor); ec)
@@ -1092,7 +1478,11 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
   stopped.Wait();
   if (nats)
     nats->Stop();
+  if (router)
+    router->Drain();
   stream.Stop();
+  exchange.Stop();
+  slots->moves.Stop();
   for (auto& group : groups)
     group->RequestStop();
   peers.Stop();

@@ -16,6 +16,7 @@
 #include "common/backed_args.h"
 #include "facade/facade_types.h"
 #include "server/common_types.h"
+#include "server/lock_tag.h"
 
 namespace facade {
 class RedisReplyBuilder;
@@ -44,28 +45,6 @@ using StringVec = std::vector<std::string>;
 class CommandId;
 struct ConnectionState;
 class Namespaces;
-
-struct LockTagOptions {
-  bool enabled = false;
-  char open_locktag = '{';
-  char close_locktag = '}';
-  unsigned skip_n_end_delimiters = 0;
-  std::string prefix;
-
-  // Returns the tag according to the rules defined by this options object.
-  std::string_view Tag(std::string_view key) const;
-
-  // Called for every key that is sharded or locked. The options never change at runtime.
-  static const LockTagOptions& instance() {
-    return instance_;
-  }
-
-  // Sets instance() from the flags. Called once at startup, and by tests that change the flags.
-  static void InitFromFlags();
-
- private:
-  static LockTagOptions instance_;
-};
 
 std::ostream& operator<<(std::ostream& os, const GlobalState& state);
 

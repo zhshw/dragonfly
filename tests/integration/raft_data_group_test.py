@@ -39,6 +39,8 @@ class RaftDataGroupFixture(unittest.TestCase):
 
     def setUp(self):
         self.bin = Path(os.environ.get("DRAGONFLY_PATH", "build-dbg/dragonfly")).resolve()
+        # An older bundle can format and populate the cluster. Every restart uses self.bin.
+        initial_bin = Path(os.environ.get("RAFT_INITIAL_DRAGONFLY_PATH", self.bin)).resolve()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -89,7 +91,7 @@ class RaftDataGroupFixture(unittest.TestCase):
                         options += ["--initial-controllers", initial_voters(self.groups[10])]
                 subprocess.run(
                     [
-                        self.bin.with_name("raft_storage"),
+                        initial_bin.with_name("raft_storage"),
                         "format",
                         self.root / str(node),
                         self.cluster_id,
@@ -127,14 +129,14 @@ class RaftDataGroupFixture(unittest.TestCase):
         self.config.write_text(json.dumps({"groups": groups}))
         for node in self.raft:
             if node != self.new_controller:
-                self.start(node)
+                self.start(node, initial_bin)
         for node in self.resp:
             with self.client(node) as client:
                 self.wait_for(client.ping)
                 self.assertEqual(client.info("server")["multiplexing_api"], "iouring")
         print(f"Client I/O backend verified: iouring ({len(self.resp)} nodes)", flush=True)
 
-    def start(self, node):
+    def start(self, node, binary=None):
         voters = self.voters
         if node == self.new_controller:
             voters += f",{node}@{HOST}:{self.raft[node]}"
@@ -177,7 +179,7 @@ class RaftDataGroupFixture(unittest.TestCase):
                 ]
         with (self.root / f"{node}.log").open("ab") as log:
             self.proc[node] = subprocess.Popen(
-                [self.bin, *flags], stdout=log, stderr=log, cwd=self.root / str(node)
+                [binary or self.bin, *flags], stdout=log, stderr=log, cwd=self.root / str(node)
             )
         self.addCleanup(self.stop, node)
 
@@ -368,6 +370,7 @@ class RaftDataGroupTest(RaftDataGroupFixture):
         self.config = None
         for node in self.raft:
             self.start(node)
+        self.assertEqual({self.proc[n].args[0] for n in self.raft}, {self.bin})
         recovered = self.wait_for(self.slots)
         for before, after in zip(slots, recovered):
             self.assertEqual(before[:2], after[:2])
@@ -968,6 +971,7 @@ class ControllerAdminTest(RaftDataGroupFixture):
         self.config = None
         for member in self.raft:
             self.start(member)
+        self.assertEqual({self.proc[n].args[0] for n in self.raft}, {self.bin})
         with redis.Redis(host=HOST, port=check_completed()) as target:
             self.assertEqual(target.get(new_key), b"new owner write")
 

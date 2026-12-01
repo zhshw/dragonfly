@@ -9,6 +9,7 @@
 #include <absl/strings/match.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/time/time.h>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -26,9 +27,9 @@ using Action = NatsSession::Action;
 constexpr size_t kMaxControlLine = 4096;
 constexpr size_t kMaxSubscriptions = 64;
 constexpr string_view kSubject = "work.tasks";
-constexpr string_view kConsumerInfo = "$JS.API.CONSUMER.INFO.WORK.WORKERS";
-constexpr string_view kPull = "$JS.API.CONSUMER.MSG.NEXT.WORK.WORKERS";
-constexpr string_view kAckPrefix = "$JS.ACK._.DFLY.WORK.WORKERS.";
+constexpr string_view kConsumerInfo = "$JS.API.CONSUMER.INFO.WORK.";
+constexpr string_view kPull = "$JS.API.CONSUMER.MSG.NEXT.WORK.";
+constexpr string_view kAckPrefix = "$JS.ACK._.DFLY.WORK.";
 constexpr string_view kNoResponders = "NATS/1.0 503 No Responders\r\n\r\n";
 constexpr string_view kNoMessages = "NATS/1.0 404 No Messages\r\n\r\n";
 constexpr string_view kPullTimeout = "NATS/1.0 408 Request Timeout\r\n\r\n";
@@ -96,14 +97,42 @@ template <typename T> optional<T> Field(const Json& object, const char* field, T
   return value.as<T>();
 }
 
-string ConsumerInfo(NatsConfig config) {
+string Durable(uint32_t bucket) {
+  return bucket == kAllBuckets || bucket == kUnmappedBucket ? "WORKERS"
+                                                            : absl::StrCat("WORKERS-", bucket);
+}
+
+optional<uint32_t> Consumer(const NatsConfig& config, string_view name) {
+  if (name == "WORKERS")
+    return config.bucket_consumers ? kUnmappedBucket : kAllBuckets;
+  if (!config.bucket_consumers || !name.starts_with("WORKERS-"))
+    return nullopt;
+  name.remove_prefix(8);
+  uint32_t bucket;
+  if (!absl::SimpleAtoi(name, &bucket) || bucket >= config.mapping->buckets() ||
+      name != to_string(bucket))
+    return nullopt;
+  return bucket;
+}
+
+string ConsumerInfo(const NatsConfig& config, uint32_t bucket, const NatsState& state) {
+  const auto durable = Durable(bucket);
+  string filter;
+  if (!config.UsesSlots() || bucket == kUnmappedBucket)
+    filter = kSubject;
+  else if (bucket != kAllBuckets)
+    filter = config.mapping->BucketFilter(bucket);
   return absl::StrCat(
       "{\"type\":\"io.nats.jetstream.api.v1.consumer_info_response\","
-      "\"stream_name\":\"WORK\",\"name\":\"WORKERS\",\"config\":{\"durable_name\":\"WORKERS\","
-      "\"deliver_policy\":\"all\",\"ack_policy\":\"explicit\",\"replay_policy\":\"instant\","
-      "\"filter_subject\":\"work.tasks\",\"num_replicas\":3,\"max_ack_pending\":",
-      config.max_inflight, ",\"max_deliver\":", config.max_deliver,
-      ",\"ack_wait\":", uint64_t(config.lease_ms) * 1000000, "}}");
+      "\"stream_name\":\"WORK\",\"name\":\"",
+      durable, "\",\"config\":{\"durable_name\":\"", durable,
+      "\",\"deliver_policy\":\"all\",\"ack_policy\":\"explicit\",\"replay_policy\":\"instant\",",
+      filter.empty() ? "" : absl::StrCat("\"filter_subject\":", Json(filter).to_string(), ","),
+      "\"num_replicas\":3,\"max_ack_pending\":", config.max_inflight,
+      ",\"max_deliver\":", config.max_deliver,
+      ",\"ack_wait\":", uint64_t(config.lease_ms) * 1000000,
+      "},\"num_pending\":", state.messages - state.leased, ",\"num_ack_pending\":", state.leased,
+      "}");
 }
 
 string ApiError(int code, int err_code, string_view description) {
@@ -184,8 +213,8 @@ string NatsSession::ConnectInfo(uint16_t port) const {
   string urls;
   for (const auto& url : config_.connect_urls)
     absl::StrAppend(&urls, urls.empty() ? "" : ",", "\"", url, "\"");
-  return absl::StrCat("INFO {\"server_id\":\"DRAGONFLY", port,
-                      "\",\"server_name\":\"dragonfly-stream\",\"version\":\"2.11.0\",\"proto\":1,"
+  return absl::StrCat("INFO {\"server_id\":\"STREAM", port,
+                      "\",\"server_name\":\"streamd\",\"version\":\"2.11.0\",\"proto\":1,"
                       "\"auth_required\":true,\"jetstream\":true,\"headers\":true,\"max_payload\":",
                       kMaxMessage, urls.empty() ? "" : ",\"connect_urls\":[", urls,
                       urls.empty() ? "" : "]", "}\r\n");
@@ -291,7 +320,20 @@ NatsSession::Action NatsSession::Publish(string_view subject, string_view inbox,
   request.resource = config_.resource;
   request.nats_metadata = true;
   bool no_wait = false;
-  if (subject == kSubject) {
+  request.partitioned_nats = config_.UsesSlots();
+  optional<SubjectMapping::Result> mapped;
+  if (config_.mapping && !subject.starts_with('$')) {
+    auto result = config_.mapping->Transform(subject);
+    if (!result.ok()) {
+      action.output = Deliver(inbox, ApiError(400, 10003, "Mapped subject exceeds maximum length"));
+      return action;
+    }
+    mapped = *std::move(result);
+  }
+  if (mapped || subject == kSubject ||
+      (request.partitioned_nats && !config_.bucket_consumers &&
+       subject.starts_with("work.tasks.") && !subject.ends_with('.') &&
+       subject.find("..") == subject.npos && subject.find_first_of("*>") == subject.npos)) {
     auto id = MessageId(headers);
     if (!id) {
       action.output = Deliver(inbox, ApiError(400, 10003, "Unsupported NATS header or stream"));
@@ -301,10 +343,29 @@ NatsSession::Action NatsSession::Publish(string_view subject, string_view inbox,
       action.output = Deliver(inbox, ApiError(503, 10008, "Could not generate message ID"));
       return action;
     }
+    if (mapped) {
+      request.subject = std::move(mapped->subject);
+      request.routing_key = std::move(mapped->bucket);
+    } else if (request.partitioned_nats) {
+      request.subject = subject;
+      if (subject.size() > kSubject.size())
+        request.routing_key = subject.substr(kSubject.size() + 1);
+      else if (!id->empty())
+        request.routing_key = *id;
+      else
+        request.routing_key.assign(reinterpret_cast<const char*>(request.request_id.data()),
+                                   request.request_id.size());
+    }
     request.op = Op::kEnqueue;
     request.count = 1;
     request.messages.emplace_back(body);
-  } else if (subject == kPull) {
+  } else if (subject.starts_with(kPull)) {
+    const auto bucket = Consumer(config_, subject.substr(kPull.size()));
+    if (!bucket) {
+      action.output = Deliver(inbox, {}, {}, kNoResponders);
+      return action;
+    }
+    request.bucket = *bucket;
     if (inbox.empty())
       return action;
     auto object = body.size() <= kMaxControlLine ? ParseObject(body) : nullopt;
@@ -324,8 +385,25 @@ NatsSession::Action NatsSession::Publish(string_view subject, string_view inbox,
     no_wait = *immediate || *expires == 0;
     request.wait_ms = no_wait ? 0 : min<uint64_t>(kMaxWaitMs, max<uint64_t>(1, *expires / 1000000));
   } else if (subject.starts_with(kAckPrefix)) {
+    const auto suffix = subject.substr(kAckPrefix.size());
+    if (!Consumer(config_, suffix.substr(0, suffix.find('.')))) {
+      action.output = Deliver(inbox, {}, {}, kNoResponders);
+      return action;
+    }
     string raw;
     auto tail = subject.substr(subject.rfind('.') + 1);
+    const auto sep = tail.find('-');
+    if (sep != tail.npos) {
+      uint32_t partition;
+      if (!request.partitioned_nats || !absl::SimpleAtoi(tail.substr(0, sep), &partition) ||
+          partition < config_.resource.partition ||
+          partition - config_.resource.partition >= config_.partitions) {
+        action.output = Deliver(inbox, {}, {}, kNoResponders);
+        return action;
+      }
+      request.resource.partition = partition;
+      tail.remove_prefix(sep + 1);
+    }
     if (body.size() > kMaxControlLine || !AckKind(body, &request) ||
         tail.size() != 2 * Id{}.size() || !absl::HexStringToBytes(tail, &raw)) {
       action.output = Deliver(inbox, {}, {}, kNoResponders);
@@ -335,37 +413,61 @@ NatsSession::Action NatsSession::Publish(string_view subject, string_view inbox,
     copy(raw.begin(), raw.end(), token.begin());
     request.count = 1;
     request.tokens.push_back(token);
-  } else {
-    if (subject == kConsumerInfo) {
-      action.output = Deliver(inbox, ConsumerInfo(config_));
-    } else if (subject.starts_with("$JS.API.CONSUMER.INFO.")) {
-      action.output = Deliver(inbox, ApiError(404, 10014, "consumer not found"));
-    } else if (subject == "$JS.API.STREAM.INFO.WORK") {
-      action.output = Deliver(
-          inbox,
-          "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\","
-          "\"config\":{\"name\":\"WORK\",\"subjects\":[\"work.tasks\"],\"retention\":\"workqueue\","
-          "\"storage\":\"file\",\"num_replicas\":3}}");
-    } else if (subject.starts_with("$JS.API.STREAM.INFO.")) {
-      action.output = Deliver(inbox, ApiError(404, 10059, "stream not found"));
-    } else {
-      action.output = Deliver(inbox, {}, {}, kNoResponders);
+  } else if (subject == "$JS.API.STREAM.MSG.GET.WORK") {
+    auto object = body.size() <= kMaxControlLine ? ParseObject(body) : nullopt;
+    auto seq = object ? Field(*object, "seq", uint64_t{0}) : nullopt;
+    if (!seq || !*seq || object->size() != 1) {
+      action.output =
+          Deliver(inbox, ApiError(400, 10003, "Only lookup by stream sequence is supported"));
+      return action;
     }
+    request.op = Op::kGetMessage;
+    request.from = *seq;
+    if (request.partitioned_nats) {
+      const uint32_t origin = *seq >> 48;
+      if (origin != 0) {
+        if (origin < config_.resource.partition ||
+            origin - config_.resource.partition >= config_.partitions) {
+          action.output = Deliver(inbox, ApiError(404, 10037, "no message found"));
+          return action;
+        }
+        request.resource.partition = origin;
+      }
+    }
+  } else if (subject.starts_with(kConsumerInfo)) {
+    auto bucket = Consumer(config_, subject.substr(kConsumerInfo.size()));
+    if (!bucket) {
+      action.output = Deliver(inbox, ApiError(404, 10014, "consumer not found"));
+      return action;
+    }
+    request.op = Op::kConsumerInfo;
+    request.bucket = *bucket;
+  } else if (subject == "$JS.API.STREAM.INFO.WORK") {
+    request.op = Op::kStreamInfo;
+  } else {
+    if (subject.starts_with("$JS.API.CONSUMER.INFO."))
+      action.output = Deliver(inbox, ApiError(404, 10014, "consumer not found"));
+    else if (subject.starts_with("$JS.API.STREAM.INFO.") ||
+             subject.starts_with("$JS.API.STREAM.MSG.GET."))
+      action.output = Deliver(inbox, ApiError(404, 10059, "stream not found"));
+    else
+      action.output = Deliver(inbox, {}, {}, kNoResponders);
     return action;
   }
-  Reply reply{request.op, string(inbox), request.count, no_wait};
+  Reply reply{request.op, string(inbox), request.count, no_wait, request.bucket};
   action.work.emplace(Work{std::move(request), std::move(reply)});
   return action;
 }
 
 string NatsSession::Deliver(string_view inbox, string_view body, string_view reply,
-                            string_view headers) {
+                            string_view headers, string_view subject) {
   for (auto it = subs_.begin(); it != subs_.end(); ++it) {
     auto& sub = it->second;
     if (!Matches(sub.subject, inbox))
       continue;
     string frame;
-    absl::StrAppend(&frame, headers.empty() ? "MSG " : "HMSG ", inbox, " ", it->first, " ");
+    absl::StrAppend(&frame, headers.empty() ? "MSG " : "HMSG ", subject.empty() ? inbox : subject,
+                    " ", it->first, " ");
     if (!reply.empty())
       absl::StrAppend(&frame, reply, " ");
     if (!headers.empty())
@@ -401,6 +503,41 @@ NatsSession::Completion NatsSession::Complete(const Reply& request, string_view 
 string NatsSession::Respond(const Reply& request, bool success, uint16_t code, Reader* reader) {
   if (request.inbox.empty())
     return {};
+  if (request.op == Op::kGetMessage) {
+    uint64_t seq, at;
+    string_view subject, body;
+    if (code == static_cast<uint16_t>(Code::kOutOfRange))
+      return Deliver(request.inbox, ApiError(404, 10037, "no message found"));
+    if (!success || !reader->Number(&seq) || !reader->Number(&at) || !reader->String(&subject) ||
+        !reader->Blob(&body) || !reader->remaining().empty())
+      return Deliver(request.inbox, ApiError(503, 10008, "message read unavailable"));
+    const auto timestamp =
+        absl::FormatTime(absl::RFC3339_full, absl::FromUnixMillis(at), absl::UTCTimeZone());
+    return Deliver(
+        request.inbox,
+        absl::StrCat(
+            "{\"type\":\"io.nats.jetstream.api.v1.stream_msg_get_response\",\"message\":{\"seq\":",
+            seq, ",\"subject\":", Json(string(subject.empty() ? kSubject : subject)).to_string(),
+            ",\"time\":\"", timestamp, "\",\"data\":\"", absl::Base64Escape(body), "\"}}"));
+  }
+  if (request.op == Op::kConsumerInfo || request.op == Op::kStreamInfo) {
+    NatsState state;
+    if (!success || !state.Decode(reader))
+      return Deliver(request.inbox, ApiError(503, 10008, "queue statistics unavailable"));
+    if (request.op == Op::kConsumerInfo)
+      return Deliver(request.inbox, ConsumerInfo(config_, request.bucket, state));
+    return Deliver(
+        request.inbox,
+        absl::StrCat(
+            "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\","
+            "\"config\":{\"name\":\"WORK\",\"subjects\":[\"work.tasks\"",
+            config_.UsesSlots() && !config_.bucket_consumers ? ",\"work.tasks.>\"" : "",
+            config_.mapping ? "," + Json(config_.mapping->filter()).to_string() : "",
+            "],\"retention\":\"workqueue\",\"storage\":\"file\",\"num_replicas\":3},",
+            "\"state\":{\"messages\":", state.messages, ",\"bytes\":", state.bytes,
+            ",\"first_seq\":", state.first, ",\"last_seq\":", state.last, ",\"consumer_count\":",
+            config_.bucket_consumers ? uint64_t(config_.mapping->buckets()) + 1 : 1, "}}"));
+  }
   if (request.op == Op::kAck || request.op == Op::kNack || request.op == Op::kTouch) {
     uint16_t count, item;
     if (success && reader->Number(&count) && count == 1 && reader->Number(&item) && item == 0)
@@ -447,9 +584,20 @@ string NatsSession::PullReply(const Reply& request, Reader* reader) {
     }
     const auto hex = absl::BytesToHexString(
         string_view(reinterpret_cast<const char*>(token.data()), token.size()));
-    const auto ack = absl::StrCat(kAckPrefix, attempt, ".", sequence, ".", delivery_sequence, ".",
-                                  enqueued_ms * 1000000, ".", pending, ".", hex);
-    frames.append(Deliver(request.inbox, body, ack));
+    string_view subject = kSubject;
+    string token_prefix;
+    if (config_.UsesSlots()) {
+      uint32_t partition;
+      if (!reader->Number(&partition) || !reader->String(&subject))
+        return Deliver(request.inbox, {}, {}, kNoResponders);
+      token_prefix = absl::StrCat(partition, "-");
+      if (subject.empty())
+        subject = kSubject;
+    }
+    const auto ack = absl::StrCat(kAckPrefix, Durable(request.bucket), ".", attempt, ".", sequence,
+                                  ".", delivery_sequence, ".", enqueued_ms * 1000000, ".", pending,
+                                  ".", token_prefix, hex);
+    frames.append(Deliver(request.inbox, body, ack, {}, subject));
   }
   if (count < request.count) {
     frames.append(

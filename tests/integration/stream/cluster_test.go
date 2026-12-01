@@ -44,9 +44,10 @@ type cluster struct {
 }
 
 type clusterConfig struct {
-	args    []string
-	env     []string
-	nodeEnv [replicas][]string
+	initialBinary string
+	args          []string
+	env           []string
+	nodeEnv       [replicas][]string
 }
 
 func require(t *testing.T, err error) {
@@ -87,9 +88,9 @@ func newCluster(t *testing.T, withNATS bool) *cluster {
 
 func newConfiguredCluster(t *testing.T, withNATS bool, config clusterConfig) *cluster {
 	t.Helper()
-	binary := os.Getenv("DRAGONFLY_PATH")
+	binary := os.Getenv("STREAMD_PATH")
 	if binary == "" {
-		binary = "../../../build-dbg/dragonfly"
+		binary = "../../../build-dbg/streamd"
 	}
 	binary, err := filepath.Abs(binary)
 	require(t, err)
@@ -124,7 +125,11 @@ func newConfiguredCluster(t *testing.T, withNATS bool, config clusterConfig) *cl
 		output, err := exec.Command(storage, "format", n.dir, c.id, fmt.Sprint(i)).CombinedOutput()
 		check(t, err == nil, "format node %d: %v\n%s", i, err, output)
 	}
+	if config.initialBinary != "" {
+		c.binary = config.initialBinary
+	}
 	c.startAll()
+	c.binary = binary
 	return c
 }
 
@@ -138,13 +143,13 @@ func (c *cluster) start(i int) {
 		streamVoters = append(streamVoters, fmt.Sprintf("%d@%s", voter, peer.stream))
 	}
 	args := []string{
-		"--cluster_mode=raft", "--raft_role=queue", "--raft_cluster_id=" + c.id,
+		"--raft_cluster_id=" + c.id,
 		fmt.Sprintf("--raft_node_id=%d", i), "--raft_quorum_voters=" + strings.Join(raftVoters, ","),
 		"--raft_listen=" + n.raft, "--stream_listen=" + n.stream,
 		"--stream_voters=" + strings.Join(streamVoters, ","),
 		"--stream_queue_id=" + base64.RawURLEncoding.EncodeToString(c.queue[:]),
 		fmt.Sprintf("--stream_lease_ms=%d", lease.Milliseconds()), "--stream_max_inflight=8",
-		fmt.Sprintf("--stream_max_log_bytes=%d", 2<<20), "--port=0", "--proactor_threads=1",
+		fmt.Sprintf("--stream_max_log_bytes=%d", 2<<20), "--proactor_threads=1",
 		"--requirepass=" + password, "--dir=" + n.dir, "--logtostderr",
 	}
 	if n.nats != "" {

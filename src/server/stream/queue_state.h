@@ -11,7 +11,9 @@
 #include <set>
 #include <vector>
 
-#include "server/stream/protocol.h"
+#include "server/stream/lease_credits.h"
+#include "server/stream/slot_move.h"
+#include "server/stream/subject_mapping.h"
 
 namespace dfly::cluster::raft {
 class PartitionLog;
@@ -46,7 +48,13 @@ enum class Record : uint8_t {
   kNack,
   kTouch,
   kRetryPolicy,
-  kPruneFailed
+  kPruneFailed,
+  kRoutedEnqueue,
+  kPartitionLayout,
+  kLeaseCredits,
+  kSlotMove,
+  kAssignedEnqueue,
+  kPruneMovedReceipts
 };
 
 enum class NackKind : uint8_t { kBackoff = 0, kDelay = 1, kTerminate = 2 };
@@ -106,8 +114,13 @@ struct Message {
   int64_t offset;
   size_t body_offset;
   uint32_t length;
+  uint16_t slot = kSlotCount;
+
+  // In a routed enqueue the subject immediately precedes the body in the same log record.
+  uint16_t subject_length = 0;
   uint64_t enqueued_ms;
   uint32_t attempt = 0;
+  uint32_t bucket = kUnmappedBucket;
   uint64_t expires_at = 0;
 
   // Lease clock time before which a returned message is not delivered again. 0 when ready.
@@ -125,6 +138,7 @@ struct Receipt {
   uint64_t first;
   uint16_t count;
   std::array<uint8_t, 32> digest;
+  uint16_t slot = kSlotCount;
   uint64_t recorded_at = 0;
 };
 
@@ -189,6 +203,22 @@ class QueueState {
 
   // Set once a RetryPolicy record applies. Snapshots then use the format that carries it.
   bool retry_configured = false;
+  bool routed_records = false;
+  std::optional<PartitionLayout> layout;
+  bool BindLayout(PartitionLayout assignment);
+  std::optional<SubjectMapping> bucket_mapping;
+  LeaseCredits credits;
+  SlotMoves moves;
+  uint64_t legacy_end = 0;
+  bool Legacy(uint16_t slot, uint64_t sequence) const {
+    return slot == kSlotCount && sequence < legacy_end;
+  }
+  bool PinsSlot(const Message& m, uint64_t sequence, uint16_t slot) const {
+    return m.slot == slot || Legacy(m.slot, sequence);
+  }
+  uint32_t LeaseLimit() const {
+    return layout ? credits.allowance : policy.max_inflight;
+  }
 
   // Retained Failed messages by failure position. Positions start at 1 and never repeat.
   std::map<uint64_t, FailedMessage> failed;
@@ -197,8 +227,8 @@ class QueueState {
  private:
   absl::Status ApplyRecord(std::string_view value, int64_t offset, uint64_t enqueued_ms,
                            const char* batch);
-  bool ApplyEnqueue(std::string_view value, int64_t offset, uint64_t enqueued_ms, const char* batch,
-                    Reader* reader);
+  bool ApplyEnqueue(bool routed, std::string_view value, int64_t offset, uint64_t enqueued_ms,
+                    const char* batch, Reader* reader);
   bool ApplyLease(Reader* reader);
   bool FinishLease(Record type, Reader* reader);
   bool ApplyNack(Reader* reader);

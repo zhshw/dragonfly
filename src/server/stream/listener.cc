@@ -164,10 +164,13 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
         Handshake(header, payload);
         return;
       }
+      if (header.op == Op::kMoveSlot && !admin)
+        return ReplyTo(header, ErrorPayload(Code::kUnauthenticated,
+                                            "Slot movement requires admin authentication"));
       auto request = ParseRequest(header.op, payload);
       if (!request)
         return ReplyTo(header, ErrorPayload(Code::kBadRequest, "Invalid Stream request"));
-      if (header.op == Op::kTake || header.op == Op::kFailed)
+      if (request->op == Op::kTake || request->op == Op::kFailed)
         request->max_response_bytes = min<uint32_t>(request->max_response_bytes, frame_limit - 12);
       weak_ptr<Connection> weak = shared_from_this();
       if (!server->handler_(std::move(*request), closed,
@@ -212,10 +215,14 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
       if (phase == Phase::kAuth && header.op == Op::kAuth) {
         string_view user, credential;
         if (reader.String(&user) && reader.Blob(&credential) && reader.remaining().empty() &&
-            user == "stream" && credential.size() == server->credential_.size() &&
-            CRYPTO_memcmp(credential.data(), server->credential_.data(), credential.size()) == 0) {
-          phase = Phase::kReady;
-          return ReplyTo(header, StatusPayload(Code::kOk));
+            (user == "stream" || user == "admin")) {
+          const auto& secret = user == "admin" ? server->admin_credential_ : server->credential_;
+          if (!secret.empty() && credential.size() == secret.size() &&
+              CRYPTO_memcmp(credential.data(), secret.data(), secret.size()) == 0) {
+            admin = user == "admin";
+            phase = Phase::kReady;
+            return ReplyTo(header, StatusPayload(Code::kOk));
+          }
         }
       }
       ReplyTo(header, ErrorPayload(Code::kUnauthenticated, "HELLO and AUTH are required"));
@@ -303,6 +310,7 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
     folly::AsyncIoUringSocket::UniquePtr socket;
     shared_ptr<atomic_bool> closed = make_shared<atomic_bool>(false);
     Phase phase = Phase::kPreface;
+    bool admin = false;
     uint32_t frame_limit = kMinFrame;
     array<char, 4096> input_buffer;
     string input;
@@ -319,8 +327,11 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
   };
 
  public:
-  Impl(string credential, Handler handler, optional<NatsConfig> nats = nullopt)
-      : credential_(std::move(credential)), handler_(std::move(handler)), nats_(std::move(nats)) {
+  Impl(string credential, Handler handler, optional<NatsConfig> nats, string admin_credential = {})
+      : credential_(std::move(credential)),
+        admin_credential_(std::move(admin_credential)),
+        handler_(std::move(handler)),
+        nats_(std::move(nats)) {
   }
 
   folly::EventBase* Loop() {
@@ -370,6 +381,7 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
   }
 
   const string credential_;
+  const string admin_credential_;
   Handler handler_;
   optional<NatsConfig> nats_;
   folly::ScopedEventBaseThread thread_{Options(), nullptr, "stream-listen-uring"};
@@ -379,8 +391,9 @@ class Listener::Impl : public folly::AsyncServerSocket::AcceptCallback {
   uint16_t port_ = 0;
 };
 
-Listener::Listener(string credential, Handler handler)
-    : impl_(make_unique<Impl>(std::move(credential), std::move(handler))) {
+Listener::Listener(string credential, Handler handler, string admin_credential)
+    : impl_(make_unique<Impl>(std::move(credential), std::move(handler), nullopt,
+                              std::move(admin_credential))) {
 }
 
 Listener::Listener(string credential, Handler handler, const NatsConfig& nats)

@@ -1,170 +1,162 @@
-# 分区路由：slot 两级映射
+# 分区路由与 slot 迁移
 
-本文说明三件事：NATS 分区设计的缺陷，slot 方案如何复用 Raft KV 已有的实现，以及能否对 nats.go 完全兼容。
+一个逻辑工作队列可以由多个三副本 Raft 分区承载。每个队列有自己的 16384 个 Redis Cluster slots。服务端把路由键映射到稳定的 slot，队列的目录组以代次控制 slot 的归属。应用可以继续使用原来的 subject 发布和订阅，运维可以独立调整物理分区数。
 
-## 原则
+启用多分区或显式配置映射、tag 规则后，NATS 可从任一 voter 发布、合并拉取，并把确认发回签发租约的分区。首分区通过队列 Raft 日志提交初始 slot 布局和 subject 映射，其余组在本组提交同一布局后才接受带 slot 的入队。扩展进程打开的组数会保留旧归属。增加物理分区需要在各 voter 上重启进程以打开新组，随后可以在线迁移单个 slot。进程启动时检查已有组目录，配置范围须覆盖全部旧组，以便旧 ACK、序号和在途额度仍可寻址。每个 voter 承载全部分区，首分区担任该队列的目录组。实施进度和验收用例见[多分区任务清单](todos/multi-partition.md)。
 
-- **只有一套动态分区。** 分区的增减和迁移只通过 slot 表完成。不再引入按 subject 前缀绑定分区、按日期建组之类的第二套机制。按日期或其他维度组织消息，由业务写进路由键的 `{tag}`。
-- **兼容 nats.go，不复刻 JetStream。** 目标是 nats.go 的现有调用不改即可工作。JetStream 的 `partition()` 映射写法也支持，但它只用来选路由键，分区仍由 slot 表决定，见下方 [partition() 映射](#partition-映射)。
-- **性能不退化。** 单分区的入队、领取、ACK 路径与现在相同。多分区时每个分区的吞吐和延迟不低于单分区，见下方性能要求。
-
-## 原理
-
-slot 方案是两级映射，和 Redis Cluster 相同：
+## 路由键与 Redis hash tag
 
 ```text
-路由键 --CRC16 & 16383--> slot (0..16383) --slot 表--> 分区（三副本 Raft 组）
+队列的取键规则 → 路由键 → Redis KeySlot → slot → (Raft 分区, generation) → 当前 leader
 ```
 
-- **第一级固定。** 键里有非空的 `{...}` 时取第一对花括号内的内容，否则取整个键。这一级永远不变，客户端也能自己算。
-- **第二级可变。** slot 表有 16384 项，每项记录 `(partition, generation)`，由 controller 提交修改。扩缩分区、迁移热点只改其中几项。
-- **前缀绑定。** 同一个 `{tag}` 的键落在同一个 slot，所以总在同一个分区，迁移时也一起移动。
+建队列时固定取键规则。启用 slot 路由后，NATS 取 `work.tasks.` 后的 subject 后缀，原生 `ENQUEUE_KEY` 取显式 routing key。旧原生 `ENQUEUE` 继续直接寻址分区。需要按订单号等指定 token 取键时，在下一节的 NATS 映射中选择通配符下标。没有业务键时，分别回退到 `Nats-Msg-Id` 或 `request_id`。没有客户端 ID 的 NATS 发布由入口生成请求 ID，同一次内部重试沿用它。客户端重新发布时若需要去重，须提供稳定 ID。
 
-路由键就是 Redis 的 key。NATS 发布取 `work.tasks.` 之后的 subject 后缀，没有后缀时取 `Nats-Msg-Id`。原生 Stream 协议在 ENQUEUE 里带路由键，缺省时取 `request_id`。
+对取出的键使用 Redis 的 `KeySlot` 规则。找到第一个 `{` 和随后的第一个 `}`，中间非空就取这段字节，否则取整个键，再算 `CRC16 & 16383`。Dragonfly 的 `KeySlot` 调用 `LockTagOptions::Tag`。队列默认使用标准花括号、空前缀及零跳过数。`streamd` 也接受原有的 `--locktag_prefix`、`--locktag_delimiter` 和 `--locktag_skip_n_end_delimiters`，将它们一起写入队列布局；节点配置与已提交值不一致时拒绝路由。[KeySlot](../../src/server/cluster_support.cc) · [Tag](../../src/server/lock_tag.cc) · [KeyTagTest](../../src/server/cluster/cluster_config_test.cc)
 
-| 消息 | 路由键 | slot 取自 |
+| 发布或路由键 | 参与 CRC16 的字节 | 结果 |
 | --- | --- | --- |
-| `PUB work.tasks.{order-42}.paid` | `{order-42}.paid` | `order-42` |
-| `PUB work.tasks.{order-42}.shipped` | `{order-42}.shipped` | `order-42`，与上一条同 slot |
-| `PUB work.tasks`，带 `Nats-Msg-Id: a1` | `a1` | `a1` |
-| ENQUEUE，路由键 `user:{7}:mail` | `user:{7}:mail` | `7` |
+| `work.tasks.{order-42}.created`、`work.tasks.{order-42}.paid` | `order-42` | 两条消息都落在 slot 9984，迁移时一起移动 |
+| 原生路由键 `billing:{order-42}:invoice` | `order-42` | 在同一队列中，与上述 NATS 消息共置 |
+| 配置 `--locktag_prefix=bull --locktag_delimiter=:`，发布 `work.tasks.bull:queue:paid` 或原生键 `bull:queue:job` | `queue` | 同属 slot 13011。非 `bull` 前缀按整键计算 |
+| `x{a}{b}`、`x{}{b}`、`x{a` | 依次为 `a`、`x{}{b}`、`x{a` | 第一对为空或未闭合时使用整键 |
+| `work.tasks`，携带 `Nats-Msg-Id: a1` | `a1` | 不要求 subject 内顺序的独立任务可以按 ID 分散 |
+
+普通前缀相同不保证共置，不同 tag 也可能碰到同一 slot。用 `{2026-12-01}` 可以把当天任务放在一起，但一个热 tag 无法拆到多个组。希望分散当天负载时可采用更细的业务键。按日期过滤、保留或释放磁盘空间还取决于 subject 索引和日志段布局。
 
 ## partition() 映射
 
-NATS 的 `{{partition(N, i, j...)}}` 取 subject 第 i、j 个通配符 token，算 `FNV-1a % N` 得到分区号。这里保留写法，换掉计算：
+已有 NATS 应用可能订阅具体的逻辑桶，例如 `work.0.>`。对于显式配置的 `{{partition(N, i...)}}`，保留原生 subject 转换语义。指定下标时按顺序拼接选中的通配符 token 字节，省略下标时使用带点号的完整源 subject，计算 `FNV-1a-32 % N`。这里的 N 是可见的逻辑桶数。扩缩物理分区只更改 slot 表。[NATS 转换实现](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/subject_transform.go#L476)
 
-```text
-work.*.*  ->  work.{{partition(4,1)}}.{{wildcard(1)}}.{{wildcard(2)}}
+例如，`work.*.* → work.{{partition(4,1)}}.{{wildcard(1)}}.{{wildcard(2)}}` 把 `work.order-42.paid` 映射为 `work.0.order-42.paid`。该队列用逻辑桶编号的十进制文本（这里是 `0`）作为 Redis 路由键，仍走同一张 slot 表。把该 slot 从 P 迁往 Q，迁移前后的消息仍匹配 `work.0.>`。启动参数示例为 `--stream_nats_mapping=work.*.*=work.{{partition(4,1)}}.{{wildcard(1)}}.{{wildcard(2)}}`，在 shell 中应将整个参数加单引号。映射支持一个 partition 函数、通配符引用和配对的尾部 `>`。默认的 `WORKERS` 领取整个队列。建队列时开启 `--stream_nats_bucket_consumers` 后，每桶有独立的 `WORKERS-<编号>` durable。例如用 `js.PullSubscribe("work.0.>", "WORKERS-0", nats.Bind("WORK", "WORKERS-0"))` 绑定桶 0。分区签发租约前检查已提交消息的桶编号，即使两个桶碰到同一 slot 也能区分。在此模式下，`WORKERS` 只处理缺省 subject `work.tasks`，映射外的业务后缀不接受发布。映射、consumer 模式和总在途额度随布局持久化。这种配置以整桶为共置单位，最多产生 N 个不同的路由键。没有配置映射的队列保留原 subject，直接用上一节的业务键获得更细的迁移粒度。
 
-第 1 个通配符 token --CRC16 & 16383--> slot --slot 表--> 分区 p
-改写后的 subject：work.p.<token1>.<token2>
-```
+## 为什么物理扩容用 slots
 
-- **选出的 token 就是路由键。** 多个下标时按顺序拼接，和 NATS 一样。键里有 `{tag}` 时仍按 tag 算 slot。
-- **N 只决定初始布局。** 建队列时把 16384 个 slot 均分给 N 个分区。之后增减分区、迁移热点都改 slot 表，映射配置不用改。
-- **改写后的分区号取入队时的 slot 归属。** 消息落盘时的 subject 带当时的分区号。slot 迁到新分区后，新消息的 subject 带新分区号，旧消息保持原样。
-- **按分区订阅也保序。** 客户端用 `work.2.>` 这类过滤只读一个分区时，迁移仍按排空规则：新分区要等原分区把该 slot 排空后才投递，同一个键不会被两个分区同时投递。迁移后这个键的新消息由订阅新分区的 consumer 收到，原分区的 consumer 不再收到它，这与 NATS 改映射后的行为相同。不按分区过滤、直接订阅 `work.>` 的 consumer 不受影响。
-- **与 NATS 的差别。** 同一个键算出的分区号和 NATS 不同，因为哈希换成了 CRC16 加查表。分区号由服务端计算，客户端只看改写后的 subject，nats.go 不受影响。只有在客户端自己按 FNV-1a 预先算分区号的应用才需要调整。
+原生 NATS 常见做法是用上述 subject 转换，再建 `WORK-0` 到 `WORK-3` 四个 stream 分别绑定对应的 subject。这适合固定分桶。若把逻辑桶数直接用作物理分区数，从 4 个桶改成 5 个，均匀哈希下约 80% 的键会改变桶号。账户映射本身没有针对单个桶内部分键的归属记录，也没有与各 stream 协调的冻结、切换和排空步骤。[NATS subject 约束](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/jetstream_cluster.go#L1239)
 
-这样 `partition()` 只是从 subject 里取路由键的一种写法，和 `{tag}`、`Nats-Msg-Id` 走同一张 slot 表，没有第二套分区机制。
-
-## 比较口径
-
-两种方案要在相同分区数下比较。全局有序、序号连续、`Nats-Expected-Last-Sequence` 只属于单个 stream，NATS 一分区就没有这些。slot 方案只有一个分区时也全都有。拿单个 stream 和多分区 slot 方案比，会把“分区”本身的代价误算成 slot 方案的缺点。
-
-同理，以下几项不是两种方案的差别：
-
-- **转发到 leader。** NATS 集群里非 leader 节点收到的发布，也要经集群路由转给 stream leader。slot 方案转给分区 leader，次数相同。
-- **按分区单独运维。** 每个 stream 能单独备份、镜像、限额，这是运维工具的问题。slot 方案的每个分区也是一个独立 Raft 组，可以提供同样的工具。
-
-## NATS 分区设计的缺陷
-
-JetStream 没有分区。一个 stream 就是一个 Raft 组，横向扩展的做法是在账户里配置 subject 映射，例如把 `work.*` 映射到 `work.{{partition(4,1)}}.{{wildcard(1)}}`，再建 `WORK-0` 到 `WORK-3` 四个 stream 分别绑定 `work.0.>` 到 `work.3.>`。服务端对指定 token 算 FNV-1a 哈希，对分区数取模，改写 subject。 [partition 映射](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/subject_transform.go#L276) · [哈希取模](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/subject_transform.go#L476) · [stream subject 不能重叠](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/jetstream_cluster.go#L1239)
-
-这是一级映射：`键 -> hash % N -> 分区`。相当于 slot 表固定为 `slot % N`，并且不允许修改。由此产生以下缺陷：
-
-1. **分区数不能改。** 键到分区的关系直接依赖 N。4 个分区扩到 5 个，约 80% 的键换分区。只能停发、重配映射、新建 stream。
-2. **不能只移动一部分键。** 映射是整体的，热点键所在的分区无法单独拆出去。
-3. **改映射后去重失效。** `Nats-Msg-Id` 只在一个 stream 的去重表里查。改映射后同一个 ID 落到另一个 stream，会再入队一次。 [去重表](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/stream.go#L5697)
-4. **改映射后乱序。** 同一个键的旧消息还在旧 stream 积压，新消息进新 stream，两边的 consumer 各自投递。要保序只能在应用层先停发，等旧 stream 排空再切。
-5. **消费端要感知分区。** 每个 worker 要知道有几个 stream、自己读哪几个。分区变化时由应用协调 worker，服务端不参与。
-6. **序号和条件发布按 stream 独立。** 四个 stream 各有一套序号，`Nats-Expected-Last-Subject-Sequence` 只在各自 stream 内成立。改映射后，同一个 subject 的前后序号分在两个 stream，条件发布在切换点失效。
-7. **映射是账户配置，不受 Raft 保护。** 映射变更不经过 stream 的 meta 记录，没有 generation，无法和数据迁移做成一个原子步骤。
+旧消息、去重回执和 subject 最后序号都在旧 stream，新 stream 上的重试可能重复入队，两个 consumer 也可能先投递新消息。应用须协调 stream 绑定、消费和切换。slot 设计将这些步骤放在服务端，由带 generation 的归属记录串起两组的提交。多个独立 stream 原本也各有序号和顺序，比较扩容时应使用相同的分区数和持久确认条件。[NATS 去重索引](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/stream.go#L5697)
 
 ## slot 方案如何复用 Raft KV
 
-Raft KV 已经实现了 slot 表、迁移状态机和 controller。队列分区复用这些，只替换迁移时搬的数据。
+队列专属代码放在 `src/server/stream/`。队列进程通过现有的 `RaftGroup::Kind::kQueue` 打开组，调用 Raft 的提交、复制、快照和恢复接口。NATS 转换、按队列查 slot、合并拉取、回执镜像、租约结算和排空放行都在 Stream 侧实现。公共 Raft 层负责组和协议版本的分派，Redis 数据组继续使用原有的 KV 状态机。[队列运行时](../../src/server/stream/queue_node.cc) · [Raft 组类型](../../src/server/cluster/raft/runtime/group.h)
 
-| Raft KV 已有 | 位置 | 队列怎么用 |
+| 可复用的机制 | Stream 的接入方式 | Redis Raft 兼容约束 |
 | --- | --- | --- |
-| 16384 个 slot，`(group, generation)` 归属，区间压缩 | [SlotDirectory](../../src/server/cluster/raft/metadata/slot_directory.h) | 直接复用，group 就是队列分区 |
-| `DataGroupRecord`：组 ID 和成员 | [slot_records.h](../../src/server/cluster/raft/protocol/slot_records.h) | 队列分区组用同一条记录，多加一个组类型字段 |
-| `SlotAssignmentRecord`：带 expected_group 和 expected_generation 的 CAS | 同上 | 直接复用 |
-| `GroupLeaderRecord`：controller 用 `DescribeQuorum` 探测各组 leader 并提交 | [controller.cc](../../src/server/cluster/raft/runtime/controller.cc) | 直接复用，NATS 入口和原生协议据此转发 |
-| broker 注册和心跳，按名字登记各监听端口 | [broker_control.h](../../src/server/cluster/raft/metadata/broker_control.h) | 加 `STREAM` 和 `NATS` 两个端口名 |
-| 数据节点以 observer 跟随元数据日志 | [data_node.cc](../../src/server/cluster/raft/runtime/data_node.cc) | 队列节点同样跟随，按分配打开分区组 |
-| `ctl:req:<id>` 幂等管理请求 | [admin_command.cc](../../src/server/cluster/raft/runtime/admin_command.cc) | 加创建队列和迁移 slot 的请求，controller 换主后重放不重复执行 |
-| `SlotMigrationRecord`：preparing、frozen、cutover 三阶段，source_finished 和 target_finished | [slot_migration.h](../../src/server/cluster/raft/metadata/slot_migration.h) | 直接复用，再加一个 `source_drained` 标记 |
-| `SlotTransferRecord`：Freeze、SourceChunk、Seal、TargetChunk、Install、Finish、Cancel | [slot_transfer_state.h](../../src/server/cluster/raft/data/slot_transfer_state.h) | 同一套阶段，chunk 内容换成队列回执 |
-| `FetchSlotImage` RPC：目标组按位置分块拉取源组镜像 | [slot_migration_driver.h](../../src/server/cluster/raft/runtime/slot_migration_driver.h) | 同一个 RPC，镜像内容换成回执 |
-| 多组共用一个 Raft 端口，按分区分发 | [partition_rpc.h](../../src/server/stream/partition_rpc.h) | 已在静态多分区中实现 |
+| slot 区间和 `(group, generation)` 归属校验 | 以 queue UUID 选择队列目录，初始按等长区间计算归属，迁移覆盖项按 slot 查询，接受管理请求时对源组和代次做 CAS。 | Redis 保有原集群 slot 表和节点约束。即使 slot 或组编号相同，两边也只更新自己的目录。[SlotDirectory](../../src/server/cluster/raft/metadata/slot_directory.h) · [归属记录](../../src/server/cluster/raft/protocol/slot_records.h) |
+| broker 注册、leader 发现、元数据回放和幂等管理请求 | 当前使用启动时配置的三个 voter 和各组的 Raft 选主结果。按 broker 心跳调度独立分区仍是控制面的后续工作。 | 已有 Redis 监听端口、管理键及其响应保持原义。[broker](../../src/server/cluster/raft/metadata/broker_control.h) · [controller](../../src/server/cluster/raft/runtime/controller.cc) · [数据节点](../../src/server/cluster/raft/runtime/data_node.cc) · [管理请求](../../src/server/cluster/raft/runtime/admin_command.cc) |
+| Freeze、分块拉取、校验摘要、Install 和切换归属 | Stream 单独编解码入队回执页。源组和目标组在同一批 voter 上复制，目标 leader 从本地源组副本取已冻结的回执页，逐页提交到目标 WAL。 | KV 仍传输原格式的 key/value 镜像，按原来的冻结和切换条件开放读写。[KV 迁移](../../src/server/cluster/raft/metadata/slot_migration.h) · [分块传输](../../src/server/cluster/raft/runtime/slot_migration_driver.h) |
+| 组内复制和共享 Raft 端口 | 现有 Stream 分派器根据 partition 将请求送到对应的队列组。 | 保留 Redis 数据组的 topic、RPC 版本、WAL、快照与磁盘目录的解释方式。[队列分派](../../src/server/stream/partition_rpc.h) · [组打开与恢复](../../src/server/cluster/raft/runtime/group.cc) |
 
-**需要新写的部分：**
+旧版本写出的 Redis 元数据、WAL 和快照须能被新二进制直接恢复，缺省启动 Redis Raft 无需初始化队列目录。新增队列记录采用可区分的类型或协议版本。如果要写入 Redis 节点也会回放的共享元数据日志，须等所有相关读取方支持该版本后再启用写入。混合版本期间应继续提供原有 Redis 服务。
 
-- **每个队列一张 slot 表。** KV 整个集群只有一张 slot 表，并要求一个 Redis node 只属于一个数据组。队列按队列 ID 各存一张表，一个节点可以同时是多个分区组的成员。表的结构和 CAS 规则不变。
+KV 的目录记录按区间压缩。队列入口从已提交的元数据生成只读查找表，分区则在提案和应用入队时校验 slot、归属代次和冻结状态。leader 换届只更新同组的 leader 信息，迁移到另一组才改变 slot 归属。controller 无需处理每条发布。
 
-- **镜像内容。** KV 的镜像是 slot 内全部 key 的 RDB。队列的镜像只有该 slot 的入队回执，以及该 slot 内各 subject 的最后序号，用于 `Nats-Expected-Last-Subject-Sequence`。已入队的消息不搬。
-- **排空和放行。** KV 在 cutover 后目标组立刻开放读写。队列在 cutover 后目标分区先只入队、不投递，等源分区把这个 slot 的消息全部处理完，提交 `Drained`，controller 记下 `source_drained`，目标分区再开始投递。源分区按 slot 统计未处理完的消息数，归零即可提交 `Drained`。
-- **服务端合并拉取。** `Fetch` 要从多个分区取消息，按分区轮转，并处理长轮询的等待和唤醒。
-- **入队校验归属。** 分区只接受自己拥有的 slot 的入队，否则返回带新归属的 `MOVED`。原生协议客户端据此改连。NATS 入口在服务端转发。
+## 发布和回执时序
 
-迁移 slot s 从分区 P 到 Q 的完整步骤：
+本地 leader 直接提交，远端 leader 由入口转发。NATS 入口在请求期限内按同一个 ID 刷新路由并重试，超时返回客户端可识别的失败。原生 Stream 客户端可根据 `MOVED` 刷新路由。
 
-| 步骤 | KV 已有 | 队列的差别 |
-| --- | --- | --- |
-| 1. P 提交 Freeze | 冻结期间该 slot 的读写返回 `TRYAGAIN` | 只拒绝入队，领取和 ACK 照常 |
-| 2. Q 拉取镜像并提交 Install | 镜像是 RDB | 镜像是回执和 subject 最后序号 |
-| 3. controller 提交 cutover | 归属改为 `(Q, gen+1)` | 相同。Q 开始接受入队，暂不投递 |
-| 4. P 提交 Drained | 无 | P 中 s 的消息全部处理完后提交 |
-| 5. Q 开始投递 | 无 | 看到 `source_drained` 后开始 |
-| 6. 双方提交 Finish | 清理源数据 | P 删除 s 的回执 |
+```mermaid
+sequenceDiagram
+    participant C as nats.go
+    participant I as NATS 入口
+    participant P as 分区 leader
+    participant R as 分区副本
+    C->>I: PublishMsg(subject, ID, body)
+    I->>I: 取路由键并查 slot 对应的分区和代次
+    I->>P: Enqueue(slot, generation, ID, body)
+    alt 归属过期或正在冻结
+        P-->>I: MOVED 或 TRYAGAIN
+        I->>I: 刷新归属或等待解冻后重试
+    else 窗口内已有同一请求的回执
+        P-->>I: 返回原入队序号
+        I-->>C: PubAck
+    else 首次入队
+        P->>R: 复制 Enqueue
+        R-->>P: 已持久化
+        P->>P: 多数提交并应用记录
+        P-->>I: 已提交的入队序号
+        I-->>C: PubAck
+    end
+```
 
-## 能否完全兼容 nats.go
+`Fetch` 由入口在符合 subject 过滤条件的分区间轮转，合并到本次 batch 上限。长轮询应能被任一有可投递消息的分区唤醒。本地持续有积压时，远端分区仍需获得领取机会。每条投递的 ACK reply subject 编码签发租约的分区和 token。`AckSync`、`Nak`、`InProgress`、`Term` 回到**签发组的当前 leader**，即使 slot 已迁走。业务 subject 独立于这个内部地址。
 
-能。nats.go 只看 subject、reply、header 和 JetStream API 的 JSON，不知道服务端有几个 Raft 组。
+当两个分区同时有积压时，队列级在途上限仍然有效。举例来说，上限为 1、唯一额度最初在 P，Q 的第一条消息需要等 P 的旧租约结算。
 
-**分区数为 1 时**，所有 slot 指向同一个分区，行为与原生 JetStream 一个 stream 完全相同。
+```mermaid
+sequenceDiagram
+    participant W as nats.go worker
+    participant I as 任一 NATS 入口
+    participant P as 旧租约签发组 P
+    participant Q as 有积压的分区 Q
+    W->>I: Fetch
+    I->>Q: 探测可投递消息和剩余额度
+    Q->>Q: 提交额度申请
+    W->>I: AckSync（旧租约）
+    I->>P: 按 ACK 地址将 token 交给 P
+    P->>P: 提交 ACK，释放一个额度
+    P-->>W: 经入口返回确认
+    P->>P: 提交向 Q 转让一个空闲额度
+    Q->>Q: 观察 P 的已提交转让，按累计值入账并唤醒拉取
+    I->>Q: 取数（按桶过滤并检查迁槽屏障）
+    Q->>Q: 提交租约
+    Q-->>W: 经入口返回正文和指向 Q 的 ACK 地址
+```
 
-**分区数大于 1 时**，逐项对照：
+## slot 迁移时序
 
-| nats.go 用法 | 服务端处理 | 与原生 JetStream |
-| --- | --- | --- |
-| `Publish`、`PublishMsg` | 按路由键找分区，转给分区 leader，返回 `PubAck` | 相同 |
-| `Nats-Msg-Id` 去重 | 回执在键所在分区，迁移时随 slot 搬 | 相同，迁移时仍有效，原生改映射时失效 |
-| `Nats-Expected-Last-Subject-Sequence` | 一个 subject 只属于一个 slot，由该分区判断，迁移时随 slot 搬 | 相同 |
-| `PubAck.Sequence`、`MsgMetadata.Sequence.Stream` | `(partition << 48) + 分区内序号`，分区 0 与单分区一致 | 单调但不连续 |
-| `GetMsg(seq)` | 按序号高位转给分区 | 相同 |
-| `GetLastMsg(subject)` | 转给 subject 所在分区 | 相同 |
-| `Fetch`、`Ack`、`Nak`、`NakWithDelay`、`InProgress`、`Term` | 服务端合并各分区，回执 subject 带分区号，按它转回 | 相同 |
-| `MaxDeliver`、`AckWait`、`MaxAckPending` | 各分区执行同一套策略，`MaxAckPending` 按分区平分或集中计数 | 相同 |
-| `StreamInfo`、`ConsumerInfo` | 汇总各分区 | 相同 |
-| 同一 subject 内的投递顺序 | subject 属于一个 slot，分区内按序号投递，迁移时排空后再切 | 相同 |
-| 整个 stream 的投递顺序 | 各分区独立投递 | 不同 |
-| `Nats-Expected-Last-Sequence` | 依赖整个 stream 的最后序号 | 不同 |
+迁移的单位是一个队列中的一个 slot。假设源组 P 持有代次 g，目标组为 Q。两个提交点分别决定谁可以接受新发布、谁可以开始投递新消息。图中的确认均以对应 Raft 组已提交并应用的记录为准。
 
-只有表中最后两行和序号连续这三项是 stream 级的全局属性，多分区时不提供。这三项 NATS 自己分区后同样不提供：`WORK-0` 到 `WORK-3` 各有序号，没有跨 stream 的顺序和条件发布。所以结论是：
+```mermaid
+sequenceDiagram
+    participant M as 队列首分区（目录组）
+    participant P as 源分区 P
+    participant Q as 目标分区 Q
+    participant W as Worker 经 NATS 入口
+    M->>P: 准备迁移 s，期望归属 P 和代次 g
+    P->>P: 提交 Freeze，截定镜像位置
+    P-->>M: 已冻结 s 的入队
+    Q->>P: 从本机已提交的源组副本逐页读取
+    P-->>Q: 带原序号、摘要和过期时刻的入队回执
+    Q->>Q: 校验摘要并提交 Install
+    Q-->>M: 镜像已应用
+    M->>M: 提交 Cutover，从 P,g 切到 Q,g+1
+    M-->>Q: 新归属生效
+    Note over P,Q: Q 接受新发布，暂缓 s 的投递。P 继续投递旧消息
+    W->>P: 对旧任务发送 ACK 或续租
+    P->>P: 未终结数归零，提交 Drained
+    P-->>M: 此次迁移的源组已排空
+    M->>M: 提交 source_drained
+    M-->>Q: 可以放行此代次的投递
+    Q->>Q: 提交 Unfence
+    Q-->>M: 此次迁移已放行
+    Q-->>W: 可领取新消息
+    M->>P: 完成迁移并释放已移交的入队回执
+```
 
-- 不分区时完全兼容。
-- 分区后，NATS 分区方案能提供的语义 slot 方案全部提供，并且迁移时去重、条件发布和 subject 内顺序都不失效。
-- 需要整个 stream 全局顺序的应用只能用一个分区，在 NATS 里也只能用一个 stream。
+管理端连接首分区的 Stream leader，用配置的 `--stream_admin_password` 认证为 `admin`，发送 `MOVE_SLOT(queue, request_id, slot, P, Q, g)`。同一请求可跨换主、重启查询进度。每队列同时执行一次迁移，其他 slots 继续工作。目录组、源组和目标组都把各自的阶段记录在本组 WAL 和快照中。[管理操作及响应](protocol.md#操作与字段) · [迁移驱动](../../src/server/stream/slot_move_driver.cc)
 
-## 代价与限制
+- **冻结和切换。** Freeze 后 P 对该 slot 的入队返回 `TRYAGAIN`，其他 slot 照常写入。Q 只有在镜像安装完成且观察到已提交的新归属后才能接受入队。过期入口发往 P 的写入不能成功。迁移命令、回执和放行都绑定迁移 ID 与代次，换主后按已提交阶段继续，同一 slot 在上次迁移完成前不能再次切换。
+- **容量不足。** 源组为冻结镜像检查磁盘预算。目标每提交一页前检查回执上限、旧租约所需的控制记录和快照余量。切换前拒绝迁移时，目标丢弃已导入的页，目录把源组代次加一，源组按已提交决定解冻。原 ID 可查询终态，重新发起迁移使用新的请求 ID 和代次。
+- **镜像和读取。** 正文、旧租约和 ACK 回执留在 P。Q 导入窗口内的入队回执时保留原始分区、序号和过期信息，重复发布返回旧序号。回执保留签发组的复制时钟期限，导入不延长窗口。当前没有按 subject 建立最后序号索引。入队回执窗口能限制回执量，subject 索引的规模和传输预算需单独约束。
+- **排空和顺序。** P 对 Ready、延迟重投和在途消息计数，直至均进入 Completed 或 Failed。Q 才能放行该 slot 的新消息。没有 worker、持续续租或积压很大时，排空没有固定时限。这个屏障保证源组旧任务先终结，不保证多个 worker 的完成顺序。需要按键串行处理时，还须限制同一键的在途数。
+- **收尾。** P 仅清理已移交的入队回执，旧 ACK 重试仍按原保留窗口处理，正文按原有保留策略回收。若要在排空前下线整个 P，需要另行迁移未终结正文和租约，或等待其自然终结。
 
-- **服务端实现量。** slot 表、迁移状态机、回执镜像、排空放行、合并拉取和归属校验都在服务端完成。NATS 把分区分配和迁移交给应用，服务端只改写 subject。
-- **迁移等待。** 迁移保序要求目标分区等源分区排空这个 slot。最坏情况下，等待时间约为源分区里最老那条消息剩下的重试时间，即 `max_attempts × (lease_ms + backoff)`。入队不停，只有冻结到切换之间返回 `TRYAGAIN`。不想等时，可以把未处理完的正文复制到目标分区先投递，这要搬正文并处理在途租约，作为后续选项。
-- **顺序的含义。** 保证的是同一 slot 内的投递顺序，与单分区相同。多个 worker 并发处理时，处理完成的先后不受保证。需要按键串行处理时，要限制每个 tag 同时只有一条在途，单分区也一样。
-- **热点 tag 拆不开。** 一个 `{tag}` 只能在一个 slot，和 Redis 相同。由使用方选择标签粒度。
-- **迁移前要启用回执窗口。** 否则要搬的回执没有上限。
-- **尚未实现。** 以上是设计。转发延迟、合并拉取的公平性、迁移各步的故障恢复都还没有实现和测试，验收项见 [多分区控制面](todos/multi-partition.md)。NATS 的映射方式已在生产中使用。
+## nats.go 兼容范围
+
+物理路由可以对应用透明。现有进程测试覆盖预置的 `WORK`、`WORKERS` 和 `work.tasks` 上的发布、领取及确认。下表列出将这些调用扩展到一个多分区逻辑队列时的约束。完整 JetStream API 的支持程度由逐项验收确定。[NATS 会话](../../src/server/stream/nats_session.cc) · [三副本测试](../../tests/integration/stream/nats_test.go)
+
+| 接口或语义 | 多分区设计边界 |
+| --- | --- |
+| 发布、订阅过滤、拉取和 ACK | 业务 subject 与逻辑桶稳定。服务端转发发布、合并拉取、按签发组结算租约。应用继续绑定同一逻辑 stream 和 consumer。 |
+| `Nats-Msg-Id` | 在回执窗口内，同一路由键和 ID 的重试须返回首次入队的序号。原生 JetStream 在同一 stream 内仅按 ID 去重。若同一 ID 改用另一业务键，仅凭各组的本地回执无法提供此保证。 |
+| `PubAck.Sequence`、`GetMsg(seq)` | PubAck 与投递元数据以高 16 位标识原分区，低 48 位标识分区内序号。`GetMsg(seq)` 直接到原组读仍存活的正文、subject 和入队时间，消息终结后返回 404/10037。跨分区数值可能倒退并且有空洞。路由模式限制分区编号和新消息序号的范围，运维须保留仍被引用的分区。 |
+| `GetLastMsg(subject)`、`Nats-Expected-Last-Subject-Sequence` | 两者均返回 JetStream 400/10003。要支持它们，按 subject 发布需固定归属，或者另建跨组索引，并在迁移期间保留最后序号与正文位置。 |
+| 顺序、`Nats-Expected-Last-Sequence` | 独立 Raft 组之间没有 stream 级全序。依赖全局顺序的队列使用单分区。全局条件发布返回 400/10003。 |
+| `StreamInfo`、`ConsumerInfo`、消费限制 | 入口汇总各组 leader 的已提交状态，各组取样时间可能不同。消息数与正文总字节数包括就绪、延迟和在途消息，终态不计入。按桶 consumer 单独统计待领和在途数。`MaxDeliver`、`AckWait` 在签发分区执行。全队列共享 `MaxAckPending`，缺额度的分区先申请，供给组先提交扣减，接收组按累计转移量去重入账。 |
 
 ## 性能要求
 
-slot 路由加在请求路径上的开销必须是常数级，并且在单分区时为零。
+单分区保留直接提交路径。旧单分区首次拆分时，若仍有存量消息或回执，初始布局把所有 slots 留在原组。未携带路由键的旧消息保留原始序号和 ACK 地址。迁槽时保守复制尚有效的旧入队回执，并等待无法归类的旧任务全部终结，再放行目标 slot 的投递。多分区入口从本地初始布局和已提交的 slot 归属变更查找分区，路由稳定时至多转发一次。各组独立合批和 fsync。Freeze 只对指定 slot 关闭入队。当前 Freeze 在源组执行器上扫描回执，Drained 检查也要遍历未终结消息，大积压下这两步会占用同组其他 slot 的执行时间。
 
-| 环节 | 要求 |
-| --- | --- |
-| 算 slot | 每条消息一次 CRC16，与 Redis 相同，只在入口算一次。单分区时跳过。 |
-| 查 slot 表 | 入口持有只读的分区快照，按数组下标查表，不加锁，不跨线程。slot 表变更时整体替换快照。 |
-| 分区内校验归属 | 状态机按 slot 下标查自己拥有的位图，O(1)。 |
-| 转发 | leader 在本节点时零转发，直接投到分区执行器。不在本节点时转一次，与 NATS 非 leader 节点转给 stream leader 相同。 |
-| 合并拉取 | 优先从本节点领导的分区取，够数即返回，不等待其他分区。不够时才向其他分区 leader 发请求。 |
-| 合批 | 每个分区独立合批和 fsync，分区之间不共享锁或队列。 |
-| 迁移 | 只有被迁移的 slot 在冻结期间返回 `TRYAGAIN`，其他 slot 和其他分区不受影响。 |
-
-验收口径：同一台机器、同样的三副本持久确认，单分区的发布和端到端结果与实现 slot 路由之前相差不超过 3%。N 个分区时，leader 均匀分布的总吞吐接近单分区的 N 倍，直到受限于磁盘或 CPU。测试组合沿用 [性能验收](todos/performance.md)，另加多分区一列。
-
-## 结论
-
-slot 两级映射是 NATS 一级哈希映射的推广。NATS 的七项缺陷都来自键到分区的关系直接依赖分区数，并且映射不受 Raft 保护。slot 方案把这层关系放进 controller 管理的 slot 表，复用 Raft KV 的 slot 目录、迁移状态机、镜像拉取 RPC 和 controller，只需新写回执镜像、排空放行、合并拉取和归属校验。nats.go 不用修改。
-
-实施步骤见 [多分区控制面](todos/multi-partition.md)。
+同机、相同三副本持久确认下，将单分区发布和端到端吞吐与改动前配对比较，验收目标为退化不超过 3%，同时报告 P99。对 1、4、8 个分区分别测总吞吐、P99 和积压，4 分区的目标为 leader 均布时总吞吐接近单分区的 4 倍。记录 CPU 与磁盘占用，区分同机三个 voter 和独立机器的部署条件。这些是目标，实际结果以基准为准。[性能验收](todos/performance.md) · [多分区任务清单](todos/multi-partition.md)

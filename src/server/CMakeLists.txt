@@ -10,16 +10,10 @@ if(APPLE)
     set(WITH_TIERING OFF CACHE BOOL "Compile for macos" FORCE)
 endif()
 
-add_executable(dragonfly dfly_main.cc version_monitor.cc cluster/raft/runtime/data_node.cc
+add_executable(dragonfly dfly_main.cc process_init.cc version_monitor.cc cluster/raft/runtime/data_node.cc
                cluster/raft/runtime/data_snapshot.cc cluster/raft/runtime/slot_migration_driver.cc)
 add_custom_target(check_dfly WORKING_DIRECTORY .. COMMAND ctest -L DFLY)
 cxx_link(dragonfly base dragonfly_lib cloud_lib dfly_raft_transport)
-if(WITH_RAFT_FOLLY)
-  target_sources(dragonfly PRIVATE stream/queue_node.cc stream/queue_snapshot.cc stream/queue_state.cc)
-  target_compile_definitions(dragonfly PRIVATE DFLY_USE_STREAM)
-  helio_cxx_test(stream/queue_state_test dfly_raft dfly_raft_folly LABELS DFLY)
-  target_sources(queue_state_test PRIVATE stream/queue_snapshot.cc stream/queue_state.cc)
-endif()
 
 if (CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   # Add core2 only to this file, thus avoiding instructions in this object file that
@@ -41,7 +35,7 @@ endif()
 
 # Define transaction library
 add_library(dfly_transaction db_slice.cc blocking_controller.cc
-            cluster_support.cc common.cc command_registry.cc
+            cluster_support.cc common.cc lock_tag.cc command_registry.cc
             execution_state.cc stats.cc synchronization.cc
             ${DF_JOURNAL_SRCS}
             server_state.cc table.cc  transaction.cc tx_base.cc
@@ -69,6 +63,9 @@ endif()
 
 # Include cluster sources definitons (not separate target for now)
 add_subdirectory(cluster)
+if(WITH_RAFT_FOLLY)
+  add_subdirectory(stream)
+endif()
 if (NOT DEFINED DF_CLUSTER_SRCS)
   message(FATAL_ERROR "Cluster source files not exported via DF_CLUSTER_SRCS")
 endif()

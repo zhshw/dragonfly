@@ -4,13 +4,13 @@
 
 | 模块 | 实现任务 |
 | --- | --- |
-| 进程与目录 | 在 `RunEngine` 注册队列角色、队列端口和静态分区配置。`raft_storage` 增加队列组身份及目录校验。数据与复制端口从各自地址加载。队列进程支持 `--port=0`。 [启动入口](../../src/server/dfly_main.cc#L353) · [目录格式化](../../src/server/cluster/raft/bootstrap/raft_storage.cc) |
-| Stream 协议 | 在拟议的 `src/server/stream/` 放置协议 codec、Folly listener、I/O 驱动和请求会话。应用接口接收结构化请求，完成结果与连接生命周期解耦。 [Stream 协议](protocol.md) · [Folly I/O](io.md) |
+| 进程与目录 | `streamd` 启动队列端口和分区。`raft_storage` 增加队列组身份及目录校验。数据与复制端口从各自地址加载。Redis 使用独立的 `dragonfly` 可执行文件。 [启动入口](../../src/server/stream/stream_main.cc) · [目录格式化](../../src/server/cluster/raft/bootstrap/raft_storage.cc) |
+| Stream 协议 | 协议编解码、Folly listener、分区路由和请求会话位于 `src/server/stream/`。应用接口接收结构化请求，完成结果与连接生命周期解耦。 [Stream 协议](protocol.md) · [Folly I/O](io.md) |
 | 分区运行时 | 新增队列分区和状态机。扩展 `RaftGroup::Kind`、topic ID/name、目录和静态启动；显式选择 flush、提交回调及业务批次限制。复用 election、Fetch、成员变更、快照数据传输和本地 apply 门槛。 [RaftGroup](../../src/server/cluster/raft/runtime/group.h) · [组打开与 topic 区分](../../src/server/cluster/raft/runtime/group.cc#L1428) |
 | 持久存储 | 在队列状态机解码版本化记录，建立顺序、租约、回执及位置索引。为批次正文实现有界 Folly 读，新增快照验证和提交回收 T。常规 follower 追加由 Folly 文件 I/O 续接现有持久发布顺序。 [分段日志接口](../../src/server/cluster/raft/log/partition_log.h) · [保存与恢复顺序](storage.md) |
 | 客户端 | 先写最小测试客户端和协议向量，再实现重连、leader 发现、并发和重试。生产者和 worker 最早可通过真实 Stream socket 验证。 |
 
-队列集成通过 CMake 加入 Folly 目标和 Linux 构建，使用现有 Raft Folly 链接项。主干的 codec/state machine 单测可独立运行。对新分支单独检查采用 Folly 的成功和错误日志，确保实验使用队列端口实际启动的网络后端。 [Folly 构建选项](../../CMakeLists.txt#L98) · [现有测试目标](../../src/server/cluster/raft/CMakeLists.txt)
+队列集成通过 CMake 加入 Folly 目标和 Linux 构建，使用现有 Raft Folly 链接项。主干的 codec/state machine 单测可独立运行。对新分支单独检查采用 Folly 的成功和错误日志，确保实验使用队列端口实际启动的网络后端。 [Folly 构建选项](../../CMakeLists.txt#L98) · [Stream 构建与测试目标](../../src/server/stream/CMakeLists.txt)
 
 ## 实现顺序
 
@@ -25,13 +25,13 @@
 在 Linux 上用 `WITH_RAFT_FOLLY=ON` 构建，安装 Go 1.26 或更新版本。Go 测试会准备三个独立目录、启动三个真实进程并发现当前 leader。原生协议和 NATS 入口共用三副本夹具。 [进程夹具](../../tests/integration/stream/cluster_test.go) · [原生协议测试](../../tests/integration/stream/native_test.go) · [NATS 测试](../../tests/integration/stream/nats_test.go)
 
 ```sh
-ninja -C build-dbg dragonfly raft_storage nats_session_test queue_state_test
-ctest --test-dir build-dbg --output-on-failure -R '^(nats_session_test|queue_state_test)$'
+ninja -C build-dbg dragonfly streamd raft_storage nats_session_test queue_state_test partition_rpc_test
+ctest --test-dir build-dbg --output-on-failure -R '^(nats_session_test|queue_state_test|partition_rpc_test)$'
 cd tests/integration/stream
 GOWORK=off go test -v -count=1 ./...
 ```
 
-测试默认使用仓库根目录的 `build-dbg/dragonfly`，可用 `DRAGONFLY_PATH` 指定其他构建的二进制绝对路径。`raft_storage` 位于同一目录。`-run TestNATSThreeReplicas` 可单独运行官方 `nats.go v1.55.0` 验收。
+测试默认使用仓库根目录的 `build-dbg/streamd`，可用 `STREAMD_PATH` 指定其他构建的二进制绝对路径。`raft_storage` 位于同一目录。`-run TestNATSThreeReplicas` 可单独运行官方 `nats.go v1.55.0` 验收。
 
 `-run TestNATSLogReclamation` 用小段和小配额触发真实回收。Go 测试用 `cc` 构建一个仅加载到测试进程的故障辅助库，在发布日志起点前、起点落盘后，以及落后副本重置到快照但尚未拉取尾部日志时停止进程。重启后验证 ACK 回执、同 ID 去重、可用容量和剩余任务正文。 [回收进程用例](../../tests/integration/stream/retention_test.go)
 
@@ -55,7 +55,7 @@ GOWORK=off go test -v -count=1 ./...
 
 ## 性能验收
 
-在 Linux 上按[当前 Folly 构建](../cluster/io_uring.md#folly-编译变体)构建 dragonfly 和相关单测目标，运行对应的队列及现有 Raft 集成测试，再做性能测试。改动代码时按仓库约定运行 `pre-commit run --files <files>`。
+在 Linux 上按[当前 Folly 构建](../cluster/io_uring.md#folly-编译变体)构建 `streamd`、`dragonfly` 和相关单测目标，运行对应的队列及现有 Raft 集成测试，再做性能测试。改动代码时按仓库约定运行 `pre-commit run --files <files>`。
 
 ### 与 Go JetStream 对照
 

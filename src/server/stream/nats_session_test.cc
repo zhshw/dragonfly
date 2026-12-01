@@ -46,6 +46,27 @@ TEST(NatsSessionTest, FragmentedHeaderPublishKeepsBinaryBodyAndStableId) {
   EXPECT_EQ(duplicate.work->request.request_id, full.work->request.request_id);
 }
 
+TEST(NatsSessionTest, PartitionMappingUsesNatsWildcardPositionsAndFullSubject) {
+  for (auto [args, expected] :
+       {pair{"97,1", "0"}, {"97,1,2", "41"}, {"97,2,1", "58"}, {"97", "21"}}) {
+    auto mapping = SubjectMapping::Parse(
+        absl::StrCat("work.*.*=bucket.{{partition(", args, ")}}.{{wildcard(2)}}"));
+    ASSERT_TRUE(mapping.ok()) << mapping.status();
+    auto result = mapping->Transform("work.order-42.paid");
+    ASSERT_TRUE(result.ok() && result->has_value());
+    EXPECT_EQ((*result)->bucket, expected);
+    EXPECT_EQ((*result)->subject, absl::StrCat("bucket.", expected, ".paid"));
+  }
+  auto tail = SubjectMapping::Parse("work.*.>=bucket.{{partition(4,1)}}.>");
+  ASSERT_TRUE(tail.ok());
+  EXPECT_EQ((*tail->Transform("work.order-42.paid.more"))->subject, "bucket.0.paid.more");
+  EXPECT_FALSE(tail->Transform("work.order-42")->has_value());
+  EXPECT_FALSE(tail->Transform("work..paid")->has_value());
+  for (auto invalid : {"work.*=x.{{partition(4,2)}}", "work.>=x.{{partition(4)}}",
+                       "work.*=$JS.{{partition(4,1)}}", "work.*=x.{{partition(0)}}"})
+    EXPECT_FALSE(SubjectMapping::Parse(invalid).ok()) << invalid;
+}
+
 TEST(NatsSessionTest, StaleAckUsesAnErrorTheGoClientRecognizes) {
   NatsSession session({{}, 1000, 8}, "secret");
   session.Next(kConnect);

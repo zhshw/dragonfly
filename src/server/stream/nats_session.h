@@ -5,8 +5,10 @@
 #pragma once
 
 #include <map>
+#include <memory>
 
 #include "server/stream/protocol.h"
+#include "server/stream/subject_mapping.h"
 
 namespace dfly::stream {
 
@@ -20,6 +22,15 @@ struct NatsConfig {
 
   // Delivery attempts before a message becomes Failed, reported as max_deliver.
   uint32_t max_deliver = 5;
+  uint32_t partitions = 1;
+  std::shared_ptr<const SubjectMapping> mapping = {};
+
+  bool bucket_consumers = false;
+
+  bool keyed_subjects = false;
+  bool UsesSlots() const {
+    return partitions > 1 || mapping || keyed_subjects;
+  }
 };
 
 // Translates a small JetStream request surface into the same queue operations as Stream v1.
@@ -31,6 +42,7 @@ class NatsSession {
     std::string inbox;
     uint16_t count = 0;
     bool no_wait = false;
+    uint32_t bucket = kAllBuckets;
   };
 
   struct Work {
@@ -68,7 +80,8 @@ class NatsSession {
   Action Publish(std::string_view subject, std::string_view inbox, std::string_view headers,
                  std::string_view body);
   std::string Deliver(std::string_view inbox, std::string_view body = {},
-                      std::string_view reply = {}, std::string_view headers = {});
+                      std::string_view reply = {}, std::string_view headers = {},
+                      std::string_view subject = {});
   std::string Respond(const Reply& request, bool success, uint16_t code, Reader* reader);
   std::string PullReply(const Reply& request, Reader* reader);
 

@@ -98,25 +98,23 @@ set(DFLY_RAFT_USE_FOLLY ${WITH_RAFT_FOLLY})
 configure_file(storage/io_config.h.in generated/raft_io_config.h)
 target_include_directories(dfly_raft_transport PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
 if(WITH_RAFT_FOLLY)
-  add_library(dfly_raft_folly storage/folly_io.cc transport/folly_rpc.cc
-              ../../stream/listener.cc ../../stream/protocol.cc ../../stream/nats_session.cc)
+  add_library(dfly_raft_folly storage/folly_io.cc transport/folly_rpc.cc)
   target_compile_features(dfly_raft_folly PUBLIC cxx_std_20)
-  target_link_libraries(dfly_raft_folly PRIVATE OpenSSL::Crypto TRDP::jsoncons absl::strings)
+  add_library(dfly_folly_io INTERFACE)
   if(TARGET Folly::folly_io_async_io_uring_backend)
-    target_link_libraries(dfly_raft_folly PRIVATE Folly::folly_io_async_io_uring_backend
+    target_link_libraries(dfly_folly_io INTERFACE Folly::folly_io_async_io_uring_backend
                           Folly::folly_io_async_scoped_event_base_thread
                           Folly::folly_io_async_async_io_uring_socket
                           Folly::folly_io_async_server_socket
                           Folly::folly_executors_cpu_thread_pool_executor)
     set(raft_folly_test_lib Folly::folly_synchronization_baton)
   else()
-    target_link_libraries(dfly_raft_folly PRIVATE Folly::folly)
+    target_link_libraries(dfly_folly_io INTERFACE Folly::folly)
     set(raft_folly_test_lib Folly::folly)
   endif()
+  target_link_libraries(dfly_raft_folly PRIVATE dfly_folly_io)
   cxx_link(dfly_raft_transport dfly_raft_folly)
   helio_cxx_test(storage/folly_io_test dfly_raft_folly ${raft_folly_test_lib} fibers2 LABELS DFLY)
-  helio_cxx_test(../../stream/nats_session_test dfly_raft_folly LABELS DFLY)
-  helio_cxx_test(../../stream/partition_rpc_test dfly_raft LABELS DFLY)
 endif()
 if (DF_USE_SSL)
   target_compile_definitions(dfly_raft_transport PRIVATE DFLY_USE_SSL)

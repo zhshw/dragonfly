@@ -1,6 +1,6 @@
 # Stream 实现清单
 
-当前目标：静态三副本单分区可承载持久工作队列。已发现的问题记录在 [issues](issues/README.md)，大模块的清单拆到 [todos](todos/)。
+`streamd` 支持三副本持久工作队列和按 Redis slot 路由的 NATS 多分区。已发现的问题记录在 [issues](issues/README.md)，大模块的清单拆到 [todos](todos/)。
 
 ## 已完成
 
@@ -20,7 +20,7 @@
 
 ## 下一步
 
-[多分区控制面](todos/multi-partition.md)：静态多分区已完成。下一项是 slot 归属：入队按去重键算 slot，分区只接受自己的 slot，迁移时只搬回执。
+[多分区控制面](todos/multi-partition.md)：队列首分区已持久化 slot 归属，支持在线迁槽、跨组拉取和按签发组确认。下一项是按 broker 动态分配分区成员。
 
 ## 后续模块
 

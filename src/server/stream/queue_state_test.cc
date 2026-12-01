@@ -188,6 +188,41 @@ TEST_F(QueueStateTest, HistoricalSnapshotReplaysAckBeforeOpeningTheQueue) {
   EXPECT_EQ(restored->ProtectedOffset(), 3);
 }
 
+TEST_F(QueueStateTest, PartitionLayoutAndRoutedReceiptSurviveHistoricalSnapshot) {
+  const PartitionLayout layout{0, 4, "work.*=bucket.{{partition(4,1)}}.{{wildcard(1)}}", 8};
+  auto binding = RecordValue(Record::kPartitionLayout);
+  layout.Encode(&binding);
+  Append(binding);
+  Request enqueue{};
+  enqueue.request_id = Id{7};
+  enqueue.slot = 123;
+  enqueue.subject = "bucket.0.a";
+  enqueue.messages.emplace_back("body");
+  Append(EncodeEnqueue(enqueue));
+  const raft::LogPosition cut{1, 3};
+  Lease(Id{9});
+  Ack(Id{9});
+  Trim(3);
+
+  QueueState image(policy_);
+  ASSERT_TRUE(image.Apply(*log_, cut.end_offset).ok());
+  raft::MembershipHistory membership;
+  ASSERT_TRUE(membership.Update(*log_).ok());
+  ASSERT_TRUE(WriteQueueSnapshot(image, 6, 6, "cluster", membership, log_.get()).ok());
+  auto restored = ReadQueueSnapshot(*log_, cut, policy_, "cluster");
+  ASSERT_TRUE(restored.ok()) << restored.status();
+  EXPECT_EQ(restored->layout, layout);
+  ASSERT_EQ(restored->messages.at(1).slot, enqueue.slot);
+  EXPECT_EQ(restored->messages.at(1).subject_length, enqueue.subject.size());
+  EXPECT_EQ(restored->enqueues.at(enqueue.request_id).slot, enqueue.slot);
+  ASSERT_TRUE(restored->Apply(*log_, 6).ok());
+  EXPECT_EQ(restored->enqueues.at(enqueue.request_id).digest, Digest(EncodeEnqueue(enqueue)));
+  enqueue.slot = 9999;
+  enqueue.request_id = Id{8};
+  Append(EncodeEnqueue(enqueue));
+  EXPECT_TRUE(absl::IsDataLoss(restored->Apply(*log_, 7)));
+}
+
 TEST_F(QueueStateTest, ReceiptQuotaReservesAckAndPrunesOnlyCommittedTime) {
   const Id a{1}, b{2}, token{9};
   Enable({100, 200, 2, 2});
@@ -576,6 +611,126 @@ TEST_F(QueueStateTest, FailedAndDelayedSurviveSnapshotAndPruneUnpinsTheLog) {
   EXPECT_TRUE(state.failed.empty());
   EXPECT_EQ(state.FailedStart(), 3);
   EXPECT_EQ(state.ProtectedOffset(), state.messages.at(3).offset);
+}
+
+TEST_F(QueueStateTest, SnapshotRestoresTargetFenceBucketAndCutoverGeneration) {
+  PartitionLayout layout{0, 2, "orders.*=work.{{partition(4,1)}}.{{wildcard(1)}}", 8, true};
+  layout.tags.prefix = "bull";
+  auto record = RecordValue(Record::kPartitionLayout);
+  layout.Encode(&record);
+  Append(record);
+  SlotMove move{Id{9}, 13907, 1, 0, 1};
+  Append(MoveRecord(MovePhase::kStart, move));
+  auto install = MoveRecord(MovePhase::kInstalled, move);
+  Put<uint32_t>(0, &install);
+  install.append(32, '\0');
+  Append(install);
+  Append(MoveRecord(MovePhase::kCutover, move));
+  Append(MoveRecord(MovePhase::kActivate, move));
+  Request request{};
+  request.request_id = Id{2};
+  request.subject = "work.0.a";
+  request.slot = move.slot;
+  request.messages = {"payload"};
+  auto enqueue = RecordValue(Record::kAssignedEnqueue);
+  Put<uint64_t>(2, &enqueue);
+  enqueue += EncodeEnqueue(request);
+  Append(enqueue);
+  const raft::LogPosition cut{1, log_->End().end_offset};
+  QueueState image(policy_);
+  ASSERT_TRUE(Catch(&image).ok());
+  Append(MoveRecord(MovePhase::kConfirm, move));
+  Append(MoveRecord(MovePhase::kUnfence, move));
+  Lease(Id{3});
+  Ack(Id{3});
+  Trim(cut.end_offset);
+  const auto end = log_->End().end_offset;
+  raft::MembershipHistory membership;
+  ASSERT_TRUE(membership.Update(*log_).ok());
+  ASSERT_TRUE(WriteQueueSnapshot(image, end, end, "cluster", membership, log_.get()).ok());
+  auto restored = ReadQueueSnapshot(*log_, cut, policy_, "cluster");
+  ASSERT_TRUE(restored.ok()) << restored.status();
+  ASSERT_EQ(restored->layout, layout);
+  EXPECT_TRUE(restored->moves.Fenced(move.slot));
+  EXPECT_EQ(restored->moves.Owner(layout, move.slot).generation, 2);
+  EXPECT_EQ(restored->messages.at(1).bucket, 0);
+  EXPECT_EQ(restored->LeaseLimit(), layout.InitialCredits(0));
+  ASSERT_TRUE(restored->Apply(*log_, end).ok());
+  EXPECT_TRUE(restored->Recovered());
+  EXPECT_FALSE(restored->moves.Fenced(move.slot));
+  EXPECT_TRUE(restored->messages.empty());
+}
+
+TEST(SlotMoveTest, RestoreFrozenImageAndResumePartialImport) {
+  const PartitionLayout layout{0, 2, "", 8};
+  QueueState source({{Id{42}, 0}, 400, 8, 1 << 20});
+  QueueState target({{Id{42}, 1}, 400, 8, 1 << 20});
+  ASSERT_TRUE(source.BindLayout(layout));
+  ASSERT_TRUE(target.BindLayout(layout));
+  const SlotMove move{Id{1}, 42, 0, 1, 1};
+  source.receipt_policy = ReceiptPolicy{100, 100, 1000, 1000};
+  for (uint16_t i = 0; i < 1000; ++i) {
+    Id id{uint8_t(i >> 8), uint8_t(i)};
+    source.enqueues.emplace(id, Receipt{uint64_t(i) + 1, 1, Digest("body"), move.slot, i});
+  }
+  auto apply = [&](QueueState* state, MovePhase phase, string_view body = {}) {
+    Reader reader(body);
+    if (!state->moves.Apply(phase, move, &reader, state) || !reader.remaining().empty())
+      return false;
+    ++state->moves.revision;
+    return true;
+  };
+  auto restore = [&](QueueState* state) {
+    string snapshot;
+    state->moves.Encode(&snapshot);
+    SlotMoves restored;
+    Reader reader(snapshot);
+    ASSERT_TRUE(restored.Decode(&reader, layout, state->policy.resource.partition));
+    ASSERT_TRUE(reader.remaining().empty());
+    state->moves = std::move(restored);
+  };
+  ASSERT_TRUE(apply(&source, MovePhase::kStart));
+  ASSERT_TRUE(apply(&source, MovePhase::kFreeze));
+  restore(&source);
+  EXPECT_TRUE(source.moves.Frozen(move.slot));
+  auto image = source.moves.local.at(move.slot).image;
+  ASSERT_TRUE(image);
+  ASSERT_GT(image->pages.size(), 1);
+  for (uint32_t i = 0; i < image->pages.size(); ++i) {
+    string page;
+    Put(i, &page);
+    PutBlob(image->pages[i], &page);
+    ASSERT_TRUE(apply(&target, MovePhase::kPage, page));
+    restore(&target);
+    EXPECT_TRUE(target.moves.Fenced(move.slot));
+    EXPECT_FALSE(apply(&target, MovePhase::kPage, page));
+  }
+  string install;
+  Put<uint32_t>(image->pages.size(), &install);
+  install.append(reinterpret_cast<const char*>(image->digest.data()), image->digest.size());
+  string damaged = install;
+  damaged.back() ^= 1;
+  EXPECT_FALSE(apply(&target, MovePhase::kInstalled, damaged));
+  ASSERT_TRUE(apply(&target, MovePhase::kInstalled, install));
+  ASSERT_TRUE(apply(&source, MovePhase::kCutover));
+  ASSERT_TRUE(apply(&target, MovePhase::kActivate));
+  restore(&target);
+  EXPECT_EQ(target.moves.receipt_count, 1000);
+  EXPECT_TRUE(target.moves.Fenced(move.slot));
+  const auto& receipt = target.moves.receipts.at(move.slot).at(Id{0, 8});
+  EXPECT_EQ(receipt.first, 9);
+  EXPECT_EQ(receipt.expiry, 108);
+  ASSERT_TRUE(apply(&source, MovePhase::kDrained));
+  ASSERT_TRUE(apply(&source, MovePhase::kConfirm));
+  ASSERT_TRUE(apply(&target, MovePhase::kUnfence));
+  ASSERT_TRUE(apply(&source, MovePhase::kRelease));
+  ASSERT_TRUE(apply(&source, MovePhase::kDone));
+  restore(&source);
+  EXPECT_EQ(source.moves.Owner(layout, move.slot).generation, 2);
+  EXPECT_FALSE(source.moves.active);
+  EXPECT_FALSE(target.moves.Fenced(move.slot));
+  EXPECT_TRUE(source.enqueues.empty());
+  EXPECT_EQ(source.moves.exported_expiries.size(), 1000);
 }
 
 TEST_F(QueueStateTest, RetryPolicyFitsTheDiskBudget) {

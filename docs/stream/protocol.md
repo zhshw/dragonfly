@@ -2,13 +2,13 @@
 
 ## 监听与进程
 
-Stream 可以使用独立的客户端协议与端口。建议队列进程采用 `--cluster_mode=raft --raft_role=queue`，通过 `--stream_listen=<host:port>` 接受客户端连接，通过 `--raft_listen=<host:port>` 接受副本复制。每个 voter 启动时检查两种地址均已显式配置并可以绑定，`--port=0` 关闭 Redis 监听。与 Redis KV 同机部署时可使用独立进程、目录和端口。后续队列目录挂到 controller 的受控管理入口，管理凭证和业务凭证独立。
+队列进程使用 `streamd`。`--stream_listen=<host:port>` 接受原生协议连接，`--stream_nats_listen=<host:port>` 可选，`--raft_listen=<host:port>` 用于副本复制。Redis 和 Redis Raft 使用 `dragonfly`，两个进程各自指定数据目录和端口。已有队列配置中的 `--cluster_mode=raft --raft_role=queue --port=0` 仍可传给 `streamd`。
 
-在 `RunEngine` 分发角色时，于构造 Redis `Service` 及 Redis 端口校验前进入队列分支。新 Stream listener 使用 `folly::AsyncServerSocket`、`AsyncIoUringSocket` 和 `EventBase/IoUringBackend`，与 Raft RPC 分别监听。Stream listener 自己解析帧和认证连接，经有界队列调用分区接口。 [启动入口](../../src/server/dfly_main.cc#L353) · [现有 Folly RPC](../../src/server/cluster/raft/transport/folly_rpc.cc#L211) · [Folly I/O 设计](io.md)
+Stream listener 使用 Folly AsyncServerSocket、AsyncIoUringSocket 和 IoUringBackend，负责解析帧、认证连接和有界准入。队列节点复用已有 Raft 协议与目录格式。[启动入口](../../src/server/stream/stream_main.cc) · [Folly I/O 设计](io.md)
 
 ## 传输与帧
 
-TCP 上使用 TLS，先验证服务器证书，再发送协议前导和认证信息。隔离测试可以显式开启 loopback 明文监听。握手完成后，同一连接允许有界的并发请求，建议每连接最多一个长轮询。响应可以按完成顺序返回，通过 correlation ID 对应请求。应用若依赖操作的先后，先等待前一次操作的成功响应。批次内部的消息顺序由请求顺序确定。
+当前实现只接受 loopback TCP 地址，认证及队列流量使用明文。跨机器业务监听所需的 TLS 在[TLS 任务](todos/tls.md)中跟踪。握手完成后，同一连接允许有界的并发请求，建议每连接最多一个长轮询。响应可以按完成顺序返回，通过 correlation ID 对应请求。应用若依赖操作的先后，先等待前一次操作的成功响应。批次内部的消息顺序由请求顺序确定。
 
 客户端在第一个请求前发送一次固定八字节 ASCII 前导 `DFLYSTRM`。随后每个请求和响应使用同一个帧头。
 
@@ -44,8 +44,15 @@ TCP 上使用 TLS，先验证服务器证书，再发送协议前导和认证信
 | 6 `ACK` | `resource, list<token>` | `list<u16> item_statuses` |
 | 7 `NACK` | `resource, list<token>` | `list<u16> item_statuses` |
 | 8 `FAILED` | `resource, u64 from_position, u16 max_count, u32 max_response_bytes` | `u64 next_position, list<(u64 position, u64 sequence, u8 reason, u32 attempt, bytes32 body)>` |
+| 9 `ENQUEUE_KEY` | `resource, u64 generation, str16 routing_key, uuid request_id, list<bytes32> messages` | `list<u64> sequences`，原生响应仍使用分区内序号 |
+| 10 `FORWARD_NATS` | 入口以队列凭证认证后在 Stream 端口转发的 NATS 请求，包含目标 resource 与实际操作码 | NATS 入口解码的回复，领取结果含签发分区与业务 subject |
+| 11 `MOVE_SLOT` | 首分区的 `resource, uuid request_id, u16 slot, u32 source, u32 target, u64 expected_generation` | `u8 phase, u32 current_owner, u64 current_generation` |
 
-第一个请求是 HELLO，后接 AUTH。客户端分别等到两次握手响应，随后才能流水发送业务帧。相同 correlation ID 在响应完成前只能使用一次，重复时关闭连接。`AUTH` 身份跨 voter 一致，用于分区授权和生产者去重。凭证配置分别授予 producer、worker 和 admin 权限，认证数据禁止进访问日志或追踪。内部 Raft 地址不会作为业务 leader hint 返回。
+`ENQUEUE_KEY` 按队列持久化的 Redis tag 规则计算 slot，默认使用标准花括号。空 routing key 回退到请求 ID 的原始 16 字节。代次从 1 开始，错误的 owner 或代次返回 `MOVED`，在错误消息后依次附加 `u32 owner_partition, u64 generation`。
+
+`MOVE_SLOT` 要求使用 `AUTH admin` 和单独配置的 `--stream_admin_password`。只在首分区 leader 接受管理请求。相同 ID 与参数返回已提交阶段和当前归属。相同 ID 改参数返回 `IDEMPOTENCY_CONFLICT`，另一迁移进行中或期望归属过期返回 `TRYAGAIN`。新建请求成功时返回 Start。目录阶段为 Start=1、Cutover=5、Confirm=8、Done=11，轮询可能跳过中间阶段。各数据组另行记录 Freeze=2、Page=3、Installed=4、Activate=6、Drained=7、Unfence=9、Release=10。切换前若源组缺少镜像空间或目标组没有回执/磁盘容量，数据组提交 SourceFull=16 或 TargetFull=12。目录进入 Rollback=13，源组 Thaw=14 后，目录返回 Aborted=15。归属仍在源组，代次加一；容量恢复后用新请求 ID 和新代次重试。[迁移时序](partitioning.md#slot-迁移时序)
+
+第一个请求是 HELLO，后接 AUTH。客户端分别等到两次握手响应，随后才能流水发送业务帧。相同 correlation ID 在响应完成前只能使用一次，重复时关闭连接。`AUTH` 身份跨 voter 一致，用于分区授权和生产者去重。`stream` 身份可发布和消费，`admin` 另可提交迁槽。内部 Raft 地址不会作为业务 leader hint 返回。
 
 `INFO` 的角色枚举为 0 Unknown、1 Follower、2 Leader，`ready` 为 0 或 1。未知 leader 时 host 为空且 port 为 0。TAKE 和 FAILED 的 `max_response_bytes` 计入状态码与全部返回字段，帧头另受协商上限约束。FAILED 按失败位置分页，起始位置为包含式，0 表示最早一条，返回游标可以继续分页。早于保留起点返回 OUT_OF_RANGE。失败原因为 1 NACK 达重试上限、2 租约到期达上限、3 NATS `+TERM`。表中的时间单位均为毫秒，绝对时刻以 Unix epoch 为基准。
 
@@ -60,6 +67,7 @@ TCP 上使用 TLS，先验证服务器证书，再发送协议前导和认证信
 | 8、9 | `QUEUE_FULL`、`OUTCOME_UNKNOWN` | 明确拒绝时退避。可能追加时按原幂等键或 token 重试。 |
 | 10、11、12 | `IDEMPOTENCY_CONFLICT`、`STALE_TOKEN`、`TOKEN_ALREADY_SETTLED` | 检查请求内容或任务尝试。后两项也可作为逐 token 结果。 |
 | 13、14 | `OUT_OF_RANGE`、`RESPONSE_TOO_SMALL` | 用返回的最早游标或所需字节数调整请求。 |
+| 16、17 | `MOVED`、`TRYAGAIN` | 按最新归属或在冻结解除后用相同 ID 重试。 |
 | 15 | `BUSY` | 当前请求在准入阶段被拒绝，按客户端退避重试。 |
 
 帧级失败在 status 后携带 `str16 message`。其中 NOT_LEADER 追加 `u32 term, str16 leader_host, u16 leader_port`，OUT_OF_RANGE 追加 `u64 first_sequence`，RESPONSE_TOO_SMALL 追加 `u32 required_bytes`。ACK/NACK 的逐项状态为纯 u16。服务端可对可解析的未知 opcode 返回 BAD_REQUEST。

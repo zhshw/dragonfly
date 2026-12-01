@@ -41,6 +41,10 @@ struct QueueOptions {
   // Applied once with a RetryPolicy record when it differs from the default.
   RetryPolicy retry;
   uint32_t partitions = 1;
+  std::string nats_mapping;
+  std::string admin_credential;
+  bool bucket_consumers = false;
+  LockTagOptions tags = {};
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);

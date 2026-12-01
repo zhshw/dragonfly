@@ -108,11 +108,22 @@ string RecordValue(Record type) {
 }
 
 string EncodeEnqueue(const Request& request) {
-  auto value = RecordValue(Record::kEnqueue);
+  const bool routed = request.slot < kSlotCount;
+  auto value = RecordValue(routed ? Record::kRoutedEnqueue : Record::kEnqueue);
+  if (routed)
+    Put(request.slot, &value);
   PutId(request.request_id, &value);
   Put<uint16_t>(request.messages.size(), &value);
-  for (const auto& body : request.messages)
-    PutBlob(body, &value);
+  for (const auto& body : request.messages) {
+    if (routed) {
+      Put<uint16_t>(request.subject.size(), &value);
+      Put<uint32_t>(body.size(), &value);
+      value.append(request.subject);
+      value.append(body);
+    } else {
+      PutBlob(body, &value);
+    }
+  }
   return value;
 }
 
@@ -191,12 +202,24 @@ bool QueueState::Recovered() const {
   return initialized && applied >= recovery_end;
 }
 
+bool QueueState::BindLayout(PartitionLayout assignment) {
+  if (assignment.bucket_consumers) {
+    auto mapping = SubjectMapping::Parse(assignment.mapping);
+    if (!mapping.ok())
+      return false;
+    bucket_mapping = *std::move(mapping);
+  }
+  layout = std::move(assignment);
+  return true;
+}
+
 bool QueueState::CanReserveReceipts(uint16_t count, size_t pending_enqueues,
                                     uint64_t pending_messages) const {
   // An ACK moves one message into the ACK receipts, so it does not change this sum.
-  return !receipt_policy || (enqueues.size() + pending_enqueues < receipt_policy->max_enqueue &&
-                             acknowledged.size() + messages.size() + pending_messages + count <=
-                                 receipt_policy->max_ack);
+  return !receipt_policy ||
+         (enqueues.size() + moves.receipt_count + pending_enqueues < receipt_policy->max_enqueue &&
+          acknowledged.size() + messages.size() + pending_messages + count <=
+              receipt_policy->max_ack);
 }
 
 optional<uint64_t> QueueState::NextReceiptExpiry() const {
@@ -209,6 +232,10 @@ optional<uint64_t> QueueState::NextReceiptExpiry() const {
     return start + min<uint64_t>(window, UINT64_MAX - start);
   };
   auto enqueue = deadline(enqueue_times_, receipt_policy->enqueue_ms);
+  if (!moves.exported_expiries.empty()) {
+    const auto next = *moves.exported_expiries.begin();
+    enqueue = min(enqueue.value_or(next), next);
+  }
   auto ack = deadline(ack_times_, receipt_policy->ack_ms);
   return enqueue && ack ? min(*enqueue, *ack) : (enqueue ? enqueue : ack);
 }
@@ -288,7 +315,8 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
   }
   if (!initialized)
     return absl::DataLossError("Queue data without initialization");
-  if (receipt_policy && (type == Record::kEnqueue || type == Record::kAck)) {
+  if (receipt_policy && (type == Record::kEnqueue || type == Record::kAssignedEnqueue ||
+                         type == Record::kRoutedEnqueue || type == Record::kAck)) {
     if (value.size() < 2 + sizeof(uint64_t))
       return absl::DataLossError("Missing queue receipt time");
     Reader clock(value.substr(value.size() - sizeof(uint64_t)));
@@ -302,9 +330,74 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
   }
   bool valid = false;
   switch (type) {
-    case Record::kEnqueue:
-      valid = ApplyEnqueue(value, offset, enqueued_ms, batch, &input);
+    case Record::kPruneMovedReceipts: {
+      uint32_t origin;
+      uint64_t clock;
+      valid = layout && input.Number(&origin) && input.Number(&clock);
+      if (valid) {
+        for (auto& [slot, table] : moves.receipts)
+          erase_if(table, [&](const auto& item) {
+            const auto& r = item.second;
+            return r.origin == origin && r.expiry && r.expiry <= clock;
+          });
+        moves.RebuildExpiry();
+      }
       break;
+    }
+    case Record::kAssignedEnqueue: {
+      uint64_t generation;
+      if (!layout || !input.Number(&generation))
+        break;
+      value = input.remaining();
+      uint16_t slot;
+      uint8_t nested_version, nested_kind;
+      Reader check(value);
+      if (!check.Number(&nested_version) || nested_version != kRecordVersion ||
+          !check.Number(&nested_kind) ||
+          nested_kind != static_cast<uint8_t>(Record::kRoutedEnqueue) || !check.Number(&slot) ||
+          slot >= kSlotCount || moves.LocalOwner(*layout, slot).generation != generation)
+        break;
+      input = Reader(value.substr(2));
+      valid = ApplyEnqueue(true, value, offset, enqueued_ms, batch, &input);
+      break;
+    }
+    case Record::kEnqueue:
+    case Record::kRoutedEnqueue:
+      valid =
+          ApplyEnqueue(type == Record::kRoutedEnqueue, value, offset, enqueued_ms, batch, &input);
+      break;
+    case Record::kPartitionLayout: {
+      auto assignment = PartitionLayout::Decode(&input);
+      valid = !layout && assignment && policy.resource.partition >= assignment->first;
+      if (valid) {
+        valid = assignment->max_inflight == policy.max_inflight &&
+                leased.size() <= assignment->InitialCredits(policy.resource.partition);
+        if (valid) {
+          credits.allowance = assignment->InitialCredits(policy.resource.partition);
+          if (assignment->count == 1 && assignment->first == policy.resource.partition)
+            legacy_end = next_sequence;
+          valid = BindLayout(*std::move(assignment));
+        }
+      }
+      break;
+    }
+    case Record::kSlotMove: {
+      uint8_t phase;
+      if (!input.Number(&phase))
+        break;
+      auto move = SlotMove::Decode(&input);
+      valid = layout && move && moves.Apply(static_cast<MovePhase>(phase), *move, &input, this);
+      if (valid)
+        moves.revision = offset + 1;
+      break;
+    }
+    case Record::kLeaseCredits: {
+      auto transfer = CreditTransfer::Decode(&input);
+      valid =
+          transfer && layout &&
+          credits.Apply(*transfer, *layout, policy.resource.partition, leased.size(), offset + 1);
+      break;
+    }
     case Record::kLease:
       valid = ApplyLease(&input);
       break;
@@ -365,6 +458,8 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
       valid = receipt_policy && input.Number(&time) && time >= receipt_time;
       if (valid) {
         receipt_time = time;
+        moves.exported_expiries.erase(moves.exported_expiries.begin(),
+                                      moves.exported_expiries.upper_bound(time));
         PruneReceipts();
       }
       break;
@@ -376,24 +471,47 @@ absl::Status QueueState::ApplyRecord(string_view value, int64_t offset, uint64_t
                                             : absl::DataLossError("Invalid queue state transition");
 }
 
-bool QueueState::ApplyEnqueue(string_view value, int64_t offset, uint64_t enqueued_ms,
+bool QueueState::ApplyEnqueue(bool routed, string_view value, int64_t offset, uint64_t enqueued_ms,
                               const char* batch, Reader* input) {
   Id id;
   uint16_t count;
+  uint16_t slot = kSlotCount;
+  if (routed && (!input->Number(&slot) || slot >= kSlotCount))
+    return false;
+  if (routed && layout &&
+      (moves.LocalOwner(*layout, slot).partition != policy.resource.partition ||
+       moves.Frozen(slot)))
+    return false;
   if (!input->Identifier(&id) || !input->Number(&count) || count == 0 || count > kMaxBatch ||
       count > numeric_limits<uint64_t>::max() - next_sequence || enqueues.contains(id) ||
       !CanReserveReceipts(count)) {
     return false;
   }
-  enqueues.emplace(id, Receipt{next_sequence, count, Digest(value), receipt_time});
+  routed_records |= routed;
+  enqueues.emplace(id, Receipt{next_sequence, count, Digest(value), slot, receipt_time});
   if (receipt_policy)
     enqueue_times_.emplace(receipt_time, id);
   for (uint16_t i = 0; i < count; ++i) {
-    string_view body;
-    if (!input->Blob(&body) || body.size() > kMaxMessage)
+    string_view subject, body;
+    uint16_t subject_length = 0;
+    if (routed) {
+      uint32_t body_length;
+      if (!input->Number(&subject_length) || subject_length > kMaxSubject ||
+          !input->Number(&body_length) || body_length > kMaxMessage ||
+          !input->Bytes(subject_length, &subject) || !input->Bytes(body_length, &body))
+        return false;
+    } else if (!input->Blob(&body) || body.size() > kMaxMessage) {
       return false;
-    messages.emplace(next_sequence, Message{offset, size_t(body.data() - batch),
-                                            uint32_t(body.size()), enqueued_ms});
+    }
+    Message message{.offset = offset,
+                    .body_offset = size_t(body.data() - batch),
+                    .length = uint32_t(body.size()),
+                    .slot = slot,
+                    .subject_length = subject_length,
+                    .enqueued_ms = enqueued_ms};
+    if (bucket_mapping && !subject.empty() && subject != "work.tasks")
+      message.bucket = bucket_mapping->MappedBucket(subject).value_or(kUnmappedBucket);
+    messages.emplace(next_sequence, message);
     ready.insert(next_sequence++);
   }
   return true;
@@ -403,7 +521,7 @@ bool QueueState::ApplyLease(Reader* input) {
   uint64_t expires_at;
   uint16_t count;
   if (!input->Number(&expires_at) || expires_at == 0 || !input->Number(&count) || count == 0 ||
-      count > kMaxBatch || leased.size() + count > policy.max_inflight ||
+      count > kMaxBatch || leased.size() + count > LeaseLimit() ||
       count > numeric_limits<uint64_t>::max() - next_delivery) {
     return false;
   }
@@ -418,6 +536,8 @@ bool QueueState::ApplyLease(Reader* input) {
     if (message_it == messages.end())
       return false;
     auto& message = message_it->second;
+    if (moves.Fenced(message.slot))
+      return false;
     if (!ready.erase(sequence) && (!message.available_at || message.available_at > issued ||
                                    !delayed.erase({message.available_at, sequence}))) {
       return false;

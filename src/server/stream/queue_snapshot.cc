@@ -22,12 +22,17 @@ constexpr string_view kReceiptMagic = "DFQS\x02";
 // Adds the retry policy, lease clock, redelivery times and retained Failed messages.
 constexpr string_view kRetryMagic = "DFQS\x03";
 
+constexpr string_view kRoutedMagic = "DFQS\x04";
+constexpr string_view kMoveMagic = "DFQS\x06";
+constexpr string_view kLayoutMagic = "DFQS\x05";
+
 bool UsesRetryFormat(const QueueState& image) {
   return image.retry_configured || !image.delayed.empty() || !image.failed.empty() ||
          image.next_failed != 1;
 }
 
-void PutMessage(uint64_t sequence, const Message& message, bool retry, string* bytes) {
+void PutMessage(uint64_t sequence, const Message& message, bool retry, bool routed, bool buckets,
+                string* bytes) {
   Put(sequence, bytes);
   Put<uint64_t>(message.offset, bytes);
   Put<uint32_t>(message.body_offset, bytes);
@@ -37,6 +42,12 @@ void PutMessage(uint64_t sequence, const Message& message, bool retry, string* b
   Put(message.expires_at, bytes);
   if (retry)
     Put(message.available_at, bytes);
+  if (routed) {
+    Put(message.slot, bytes);
+    Put(message.subject_length, bytes);
+    if (buckets)
+      Put(message.bucket, bytes);
+  }
 }
 
 bool ReadMessage(Reader* reader, bool retry, const QueueState& state, uint64_t* sequence,
@@ -54,6 +65,19 @@ bool ReadMessage(Reader* reader, bool retry, const QueueState& state, uint64_t* 
       (message->expires_at && message->available_at)) {
     return false;
   }
+  if (state.routed_records &&
+      (!reader->Number(&message->slot) || message->slot > kSlotCount ||
+       !reader->Number(&message->subject_length) || message->subject_length > kMaxSubject ||
+       message->subject_length > body_offset ||
+       (message->slot == kSlotCount && message->subject_length != 0)))
+    return false;
+  if (state.bucket_mapping &&
+      (!reader->Number(&message->bucket) ||
+       (message->bucket != kUnmappedBucket && message->bucket >= state.bucket_mapping->buckets())))
+    return false;
+  if (state.layout && message->slot < kSlotCount && !state.moves.local.contains(message->slot) &&
+      state.layout->Owner(message->slot) != state.policy.resource.partition)
+    return false;
   message->offset = offset;
   message->body_offset = body_offset;
   return true;
@@ -65,10 +89,23 @@ template <size_t N> string_view AsBytes(const array<uint8_t, N>& value) {
 }
 
 string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id) {
-  const bool retry = UsesRetryFormat(image);
-  string bytes(retry ? kRetryMagic : image.receipt_policy ? kReceiptMagic : kMagic);
+  const bool routed = image.layout || image.routed_records;
+  const bool retry = routed || UsesRetryFormat(image);
+  string bytes(image.moves.revision   ? kMoveMagic
+               : image.layout         ? kLayoutMagic
+               : routed               ? kRoutedMagic
+               : retry                ? kRetryMagic
+               : image.receipt_policy ? kReceiptMagic
+                                      : kMagic);
   PutString(cluster_id, &bytes);
   PutBlob(image.Initialization(), &bytes);
+  if (image.layout) {
+    image.layout->Encode(&bytes);
+    Put(image.legacy_end, &bytes);
+    image.credits.Encode(&bytes);
+    if (image.moves.revision)
+      image.moves.Encode(&bytes);
+  }
   Put<uint64_t>(image.applied, &bytes);
   Put<uint64_t>(resume_at, &bytes);
   Put<uint64_t>(image.trim_cut, &bytes);
@@ -89,7 +126,7 @@ string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id
   }
   Put<uint64_t>(image.messages.size(), &bytes);
   for (const auto& [sequence, message] : image.messages)
-    PutMessage(sequence, message, retry, &bytes);
+    PutMessage(sequence, message, retry, routed, image.bucket_mapping.has_value(), &bytes);
   Put<uint64_t>(image.leased.size(), &bytes);
   for (const auto& [token, sequence] : image.leased) {
     PutId(token, &bytes);
@@ -101,6 +138,8 @@ string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id
     Put(receipt.first, &bytes);
     Put(receipt.count, &bytes);
     bytes.append(AsBytes(receipt.digest));
+    if (routed)
+      Put(receipt.slot, &bytes);
     if (image.receipt_policy)
       Put(receipt.recorded_at, &bytes);
   }
@@ -114,7 +153,8 @@ string Encode(const QueueState& image, int64_t resume_at, string_view cluster_id
     Put<uint64_t>(image.failed.size(), &bytes);
     for (const auto& [position, entry] : image.failed) {
       Put(position, &bytes);
-      PutMessage(entry.sequence, entry.message, retry, &bytes);
+      PutMessage(entry.sequence, entry.message, retry, routed, image.bucket_mapping.has_value(),
+                 &bytes);
       Put(static_cast<uint8_t>(entry.reason), &bytes);
       Put(entry.failed_at, &bytes);
     }
@@ -169,7 +209,7 @@ bool ReadFailed(Reader* reader, QueueState* state) {
 
 bool ReadTables(Reader* reader, QueueState* state) {
   uint64_t count;
-  if (!reader->Number(&count) || count > state->policy.max_inflight)
+  if (!reader->Number(&count) || count > state->LeaseLimit())
     return false;
   for (uint64_t i = 0; i < count; ++i) {
     Id token;
@@ -202,6 +242,7 @@ bool ReadTables(Reader* reader, QueueState* state) {
     string_view digest;
     if (!reader->Identifier(&id) || !reader->Number(&receipt.first) ||
         !reader->Number(&receipt.count) || !reader->Bytes(receipt.digest.size(), &digest) ||
+        (state->routed_records && (!reader->Number(&receipt.slot) || receipt.slot > kSlotCount)) ||
         (state->receipt_policy &&
          (!reader->Number(&receipt.recorded_at) || receipt.recorded_at > state->receipt_time)) ||
         receipt.first == 0 || receipt.first >= state->next_sequence || receipt.count == 0 ||
@@ -227,7 +268,10 @@ bool ReadTables(Reader* reader, QueueState* state) {
 
 absl::StatusOr<QueueState> Decode(string_view bytes, raft::LogPosition cut, QueuePolicy policy,
                                   string_view cluster_id) {
-  const bool retry = bytes.starts_with(kRetryMagic);
+  const bool moved = bytes.starts_with(kMoveMagic);
+  const bool layout = moved || bytes.starts_with(kLayoutMagic);
+  const bool routed = layout || bytes.starts_with(kRoutedMagic);
+  const bool retry = routed || bytes.starts_with(kRetryMagic);
   bool windowed = bytes.starts_with(kReceiptMagic);
   if ((!retry && !windowed && !bytes.starts_with(kMagic)) || bytes.size() <= kMagic.size() + 32)
     return absl::DataLossError("Invalid queue snapshot version");
@@ -237,17 +281,28 @@ absl::StatusOr<QueueState> Decode(string_view bytes, raft::LogPosition cut, Queu
     return absl::DataLossError("Queue snapshot SHA256 mismatch");
 
   QueueState state(policy);
+  state.routed_records = routed;
   Reader reader(bytes.substr(kMagic.size()));
   string_view cluster, init;
   uint64_t offset, resume, trim, trim_end;
   if (!reader.String(&cluster) || !reader.Blob(&init) || cluster != cluster_id ||
       init != state.Initialization())
     return absl::DataLossError("Queue snapshot identity or policy differs from the queue");
+  if (layout) {
+    auto assignment = PartitionLayout::Decode(&reader);
+    if (!assignment || !state.BindLayout(*std::move(assignment)) ||
+        policy.resource.partition < state.layout->first ||
+        state.layout->max_inflight != policy.max_inflight || !reader.Number(&state.legacy_end) ||
+        !state.credits.Decode(&reader, *state.layout, policy.resource.partition) ||
+        (moved && !state.moves.Decode(&reader, *state.layout, policy.resource.partition)))
+      return absl::DataLossError("Invalid partition layout in queue snapshot");
+  }
   if (!reader.Number(&offset) || !reader.Number(&resume) || !reader.Number(&trim) ||
       !reader.Number(&trim_end) || !reader.Number(&state.next_sequence) ||
       !reader.Number(&state.next_delivery) || state.next_sequence == 0 ||
-      state.next_delivery == 0 || offset != uint64_t(cut.end_offset) || resume > INT64_MAX ||
-      resume <= offset || trim >= offset || trim_end > offset || ((trim == 0) != (trim_end == 0)) ||
+      state.legacy_end > state.next_sequence || state.next_delivery == 0 ||
+      offset != uint64_t(cut.end_offset) || resume > INT64_MAX || resume <= offset ||
+      trim >= offset || trim_end > offset || ((trim == 0) != (trim_end == 0)) ||
       (trim != 0 && trim_end <= trim))
     return absl::DataLossError("Invalid queue snapshot bounds");
 

@@ -24,6 +24,13 @@ inline constexpr uint32_t kMaxMessage = 1 << 20;
 inline constexpr uint32_t kMaxWaitMs = 5000;
 inline constexpr uint16_t kMaxBatch = 128;
 
+inline constexpr uint16_t kSlotCount = 16384;
+inline constexpr uint16_t kMaxSubject = 512;
+
+// A pull may address the aggregate worker, a logical bucket, or just unmapped work.
+inline constexpr uint32_t kAllBuckets = UINT32_MAX;
+inline constexpr uint32_t kUnmappedBucket = UINT32_MAX - 1;
+
 enum class Op : uint16_t {
   kHello = 1,
   kAuth,
@@ -33,9 +40,15 @@ enum class Op : uint16_t {
   kAck,
   kNack,
   kFailed,
+  kEnqueueKey,
+  kForwardNats,
+  kMoveSlot,
 
   // In-process only, used by the NATS adapter for +WPI. Never parsed from the wire.
   kTouch = 0x100,
+  kGetMessage,
+  kStreamInfo,
+  kConsumerInfo,
 };
 enum class Code : uint16_t {
   kOk = 0,
@@ -53,6 +66,8 @@ enum class Code : uint16_t {
   kOutOfRange = 13,
   kResponseTooSmall = 14,
   kBusy = 15,
+  kMoved = 16,
+  kTryAgain = 17,
 };
 
 struct Resource {
@@ -110,6 +125,14 @@ std::string EncodeResponse(Header request, std::string payload);
 std::string StatusPayload(Code code);
 std::string ErrorPayload(Code code, std::string_view message);
 
+// One committed partition observation, or the sum across one queue.
+struct NatsState {
+  uint64_t messages = 0, bytes = 0, leased = 0, first = 0, last = 0;
+  void Encode(std::string* out) const;
+  bool Decode(Reader* reader);
+  void Include(const NatsState& part);
+};
+
 struct Request {
   Op op;
   Resource resource;
@@ -130,8 +153,20 @@ struct Request {
 
   // The in-process NATS adapter requests delivery metadata; the Stream wire layout stays fixed.
   bool nats_metadata = false;
+  bool partitioned_nats = false;
+
+  // kSlotCount identifies an explicitly addressed legacy enqueue without slot metadata.
+  uint16_t slot = kSlotCount;
+  std::string subject;
+  std::string routing_key;
+  uint64_t generation = 0;
+  uint32_t source = 0;
+  uint32_t target = 0;
+  uint32_t bucket = kAllBuckets;
 };
 
+// Payload of one authenticated, explicitly addressed NATS operation on a voter.
+std::string EncodeForwardNats(const Request& request);
 std::optional<Request> ParseRequest(Op op, std::string_view payload);
 
 }  // namespace dfly::stream

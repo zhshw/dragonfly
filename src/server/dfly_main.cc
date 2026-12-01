@@ -26,9 +26,6 @@
 #include <unistd.h>
 
 #ifdef __linux__
-#include <grp.h>
-#include <pwd.h>
-
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -64,24 +61,15 @@
 #include "server/common.h"
 #include "server/generic_family.h"
 #include "server/main_service.h"
+#include "server/process_init.h"
 #include "server/server_family.h"
 #include "server/set_family.h"
-#ifdef DFLY_USE_STREAM
-#include "server/stream/queue_node.h"
-#endif
 #include "server/version.h"
 #include "server/version_monitor.h"
 #include "strings/human_readable.h"
 #include "util/accept_server.h"
 #include "util/fibers/pool.h"
 #include "util/varz.h"
-
-#ifdef __APPLE__
-#include <crt_externs.h>
-#define environ (*_NSGetEnviron())
-#else
-extern char** environ;
-#endif
 
 using namespace std;
 
@@ -95,32 +83,7 @@ ABSL_FLAG(string, raft_bootstrap_topology, "",
 ABSL_FLAG(string, raft_cluster_id, "", "Cluster ID recorded by raft_storage format.");
 ABSL_FLAG(int32_t, raft_node_id, -1, "Node ID recorded by raft_storage format.");
 ABSL_FLAG(string, raft_quorum_voters, "",
-          "Static metadata or queue voters as id@host:port, separated by commas.");
-#ifdef DFLY_USE_STREAM
-ABSL_FLAG(string, stream_listen, "", "Stream client loopback host:port.");
-ABSL_FLAG(string, stream_nats_listen, "", "Optional NATS-compatible client loopback host:port.");
-ABSL_FLAG(string, stream_nats_voters, "",
-          "NATS client endpoints of all voters as id@host:port, advertised for leader failover.");
-ABSL_FLAG(string, stream_voters, "",
-          "Stream client endpoints as id@host:port, separated by commas.");
-ABSL_FLAG(string, stream_queue_id, "", "Base64url queue UUID for the Stream partition.");
-ABSL_FLAG(uint32_t, stream_partition, 0, "First static Stream partition ID.");
-ABSL_FLAG(uint32_t, stream_partitions, 1,
-          "Number of consecutive Stream partitions, each an independent Raft group.");
-ABSL_FLAG(uint32_t, stream_lease_ms, 30000, "Stream delivery lease in milliseconds.");
-ABSL_FLAG(uint32_t, stream_max_inflight, 1024, "Maximum outstanding delivery leases.");
-ABSL_FLAG(uint64_t, stream_max_log_bytes, 256 << 20, "Stream log admission budget in bytes.");
-ABSL_FLAG(uint32_t, stream_enqueue_receipt_ms, 0, "Retention time for Stream enqueue receipts.");
-ABSL_FLAG(uint32_t, stream_ack_receipt_ms, 0, "Retention time for Stream ACK receipts.");
-ABSL_FLAG(uint32_t, stream_max_enqueue_receipts, 0, "Maximum retained Stream enqueue receipts.");
-ABSL_FLAG(uint32_t, stream_max_ack_receipts, 0,
-          "Stream ACK receipts and live message reservations.");
-ABSL_FLAG(uint32_t, stream_max_attempts, 5, "Stream delivery attempts before a message fails.");
-ABSL_FLAG(std::vector<std::string>, stream_retry_backoff_ms, {},
-          "Stream redelivery delays by attempt in milliseconds; the last value repeats.");
-ABSL_FLAG(uint32_t, stream_failed_retention_ms, 0, "Retention time for Failed Stream messages.");
-ABSL_FLAG(uint32_t, stream_max_failed, 0, "Maximum retained Failed Stream messages.");
-#endif
+          "Static metadata voters as id@host:port, separated by commas.");
 ABSL_DECLARE_FLAG(int32_t, port);
 ABSL_DECLARE_FLAG(uint32_t, memcached_port);
 ABSL_DECLARE_FLAG(uint16_t, admin_port);
@@ -190,22 +153,6 @@ namespace dfly {
 bool ValidateClientTlsFlags();
 
 namespace {
-
-#ifdef DFLY_USE_STREAM
-std::optional<stream::RetryPolicy> StreamRetryPolicy() {
-  stream::RetryPolicy policy{GetFlag(FLAGS_stream_max_attempts),
-                             {},
-                             GetFlag(FLAGS_stream_failed_retention_ms),
-                             GetFlag(FLAGS_stream_max_failed)};
-  for (const auto& value : GetFlag(FLAGS_stream_retry_backoff_ms)) {
-    uint32_t ms;
-    if (!absl::SimpleAtoi(value, &ms))
-      return std::nullopt;
-    policy.backoff_ms.push_back(ms);
-  }
-  return policy;
-}
-#endif
 
 #if ABSL_HAVE_ADDRESS_SANITIZER
 // Increase stack size for all debug builds; tools like ASAN can require more than 50 KB.
@@ -297,86 +244,6 @@ template <typename... Args> unique_ptr<Listener> MakeListener(ProactorPool* pool
   return res;
 }
 
-#ifdef __linux__
-// Drops privileges to the specified user (username or numeric uid).
-// Must be called after ports are bound (so we can bind privileged ports first)
-// and BEFORE service.Init() to avoid racing with background snapshot loading.
-// Returns false on failure.
-bool DropPrivilegesToUser(const string& user_spec, const string& data_dir) {
-  // Resolve user — accept username or numeric uid.
-  // For numeric UIDs not in /etc/passwd (common in distroless containers),
-  // fall back to using the raw UID with gid=uid and no supplementary groups.
-  uid_t uid;
-  gid_t gid;
-  struct passwd* pw = nullptr;
-  if (absl::SimpleAtoi(user_spec, &uid)) {
-    pw = getpwuid(uid);  // may be NULL for UIDs not in /etc/passwd
-  } else {
-    pw = getpwnam(user_spec.c_str());
-    if (!pw) {
-      LOG(ERROR) << "--user: unknown user '" << user_spec << "'";
-      return false;
-    }
-  }
-
-  if (pw) {
-    uid = pw->pw_uid;
-    gid = pw->pw_gid;
-  } else {
-    // Numeric UID without passwd entry — use uid as gid.
-    gid = uid;
-    LOG(INFO) << "--user: uid " << uid << " not in /etc/passwd, using gid=" << gid;
-  }
-
-  // Recursively chown the data directory so the new user can access existing snapshots.
-  // Only when --dir is explicitly set. Uses lchown to avoid following symlinks.
-  if (!data_dir.empty()) {
-    namespace fs = std::filesystem;
-    auto do_chown = [&](const fs::path& p) {
-      if (lchown(p.c_str(), uid, gid) != 0) {
-        LOG(WARNING) << "lchown(" << p << ") failed: " << strerror(errno);
-      }
-    };
-    do_chown(data_dir);
-    std::error_code ec;
-    fs::recursive_directory_iterator it(data_dir, ec);
-    for (; !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-      do_chown(it->path());
-    }
-    if (ec) {
-      LOG(WARNING) << "Error iterating " << data_dir << ": " << ec.message();
-    }
-  }
-
-  // Drop supplementary groups first, then gid, then uid.
-  // Order is critical: after setuid we no longer have permission to call setgid.
-  if (pw) {
-    if (initgroups(pw->pw_name, gid) != 0) {
-      LOG(ERROR) << "initgroups failed: " << strerror(errno);
-      return false;
-    }
-  } else {
-    if (setgroups(0, nullptr) != 0) {
-      LOG(ERROR) << "setgroups failed: " << strerror(errno);
-      return false;
-    }
-  }
-
-  if (setgid(gid) != 0) {
-    LOG(ERROR) << "setgid(" << gid << ") failed: " << strerror(errno);
-    return false;
-  }
-
-  if (setuid(uid) != 0) {
-    LOG(ERROR) << "setuid(" << uid << ") failed: " << strerror(errno);
-    return false;
-  }
-
-  LOG(INFO) << "Dropped privileges to uid=" << uid << " gid=" << gid;
-  return true;
-}
-#endif  // __linux__
-
 // Returns the wildcard address for listeners without an explicit bind address: "::" when IPv6
 // sockets are dual-stack by default, so that one listener accepts both IPv4 and IPv6 clients.
 // Returns nullptr otherwise, which keeps the IPv4 wildcard. IPV6_V6ONLY is only read, never
@@ -398,56 +265,12 @@ void RunEngine(ProactorPool* pool, AcceptServer* acceptor) {
   const auto& dir = absl::GetFlag(FLAGS_dir);
   const bool raft_mode = GetFlag(FLAGS_cluster_mode) == "raft";
   const auto role = GetFlag(FLAGS_raft_role);
-  if (raft_mode && role != "controller" && role != "data" && role != "queue") {
-    LOG(ERROR) << "Expected --raft_role=controller, data or queue";
+  if (raft_mode && role != "controller" && role != "data") {
+    if (role == "queue")
+      LOG(ERROR) << "Start queue nodes with streamd";
+    else
+      LOG(ERROR) << "Expected --raft_role=controller or data";
     exit(1);
-  }
-  if (raft_mode && role == "queue") {
-#ifdef DFLY_USE_STREAM
-    if (GetFlag(FLAGS_port) != 0 || GetFlag(FLAGS_memcached_port) != 0) {
-      LOG(ERROR) << "Stream queue requires --port=0 and --memcached_port=0";
-      exit(1);
-    }
-#ifdef __linux__
-    const auto& user = GetFlag(FLAGS_user);
-    if (!user.empty() && !DropPrivilegesToUser(user, dir))
-      exit(1);
-#endif
-    auto retry = StreamRetryPolicy();
-    if (!retry) {
-      LOG(ERROR) << "Invalid --stream_retry_backoff_ms";
-      exit(1);
-    }
-    auto status = stream::RunQueue(
-        {dir.empty() ? "." : dir,
-         GetFlag(FLAGS_raft_cluster_id),
-         GetFlag(FLAGS_raft_node_id),
-         GetFlag(FLAGS_raft_listen),
-         GetFlag(FLAGS_raft_quorum_voters),
-         GetFlag(FLAGS_stream_listen),
-         GetFlag(FLAGS_stream_voters),
-         GetFlag(FLAGS_stream_queue_id),
-         GetFlag(FLAGS_stream_partition),
-         GetFlag(FLAGS_stream_lease_ms),
-         GetFlag(FLAGS_stream_max_inflight),
-         GetFlag(FLAGS_stream_max_log_bytes),
-         GetPassword(),
-         GetFlag(FLAGS_stream_nats_listen),
-         GetFlag(FLAGS_stream_nats_voters),
-         {GetFlag(FLAGS_stream_enqueue_receipt_ms), GetFlag(FLAGS_stream_ack_receipt_ms),
-          GetFlag(FLAGS_stream_max_enqueue_receipts), GetFlag(FLAGS_stream_max_ack_receipts)},
-         *retry,
-         GetFlag(FLAGS_stream_partitions)},
-        pool, acceptor);
-    if (!status.ok()) {
-      LOG(ERROR) << status;
-      exit(1);
-    }
-    return;
-#else
-    LOG(ERROR) << "Stream queue requires Linux and WITH_RAFT_FOLLY=ON";
-    exit(1);
-#endif
   }
   if (raft_mode && role == "controller") {
 #ifdef __linux__
@@ -1224,41 +1047,6 @@ void PrintBasicUsageInfo() {
 
   std::cout << output;
   std::cout.flush();
-}
-
-void ParseFlagsFromEnv() {
-  const auto& flags = absl::GetAllFlags();
-  for (char** env = environ; *env != nullptr; env++) {
-    constexpr string_view kPrefix = "DFLY_";
-    string_view environ_var = *env;
-    if (absl::StartsWith(environ_var, kPrefix)) {
-      // Per 'man environ', environment variables are included with their values
-      // in the format "name=value". Need to strip them apart, in order to work with flags object
-      pair<string_view, string_view> environ_pair =
-          absl::StrSplit(absl::StripPrefix(environ_var, kPrefix), absl::MaxSplits('=', 1));
-      const auto& [flag_name, flag_value] = environ_pair;
-      if (flag_name == "DEV_ENV" || flag_name == "PASSWORD") {
-        // The version checker and password lookup read these variables directly.
-        continue;
-      }
-
-      auto entry = flags.find(flag_name);
-      if (entry != flags.end()) {
-        if (absl::flags_internal::WasPresentOnCommandLine(flag_name)) {
-          continue;
-        }
-        string error;
-        auto& flag = entry->second;
-        bool success = flag->ParseFrom(flag_value, &error);
-        if (!success) {
-          LOG(FATAL) << "could not parse flag " << flag->Name()
-                     << " from environment variable. Error: " << error;
-        }
-      } else {
-        LOG(FATAL) << "unknown environment variable DFLY_" << flag_name;
-      }
-    }
-  }
 }
 
 int main(int argc, char* argv[]) {
