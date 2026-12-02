@@ -131,16 +131,46 @@ Redis Raft 在 v15 已经查到过 follower 的 Fetch 等待。一个慢样本�
 | Stream NVMe，配平后直连 leader，两轮 | 3,449 / 3,416 | 0.121 / 0.121 ms | 0.149 / 0.151 ms |
 | Stream tmpfs，从任意节点接入，两轮 | 5,322 / 4,815 | 0.407 / 0.433 ms | 0.454 / 0.492 ms |
 
-两套入口共用 Raft 的 Fetch、WAL 和组调度。Redis v16/v17 的正式压测显式选用 `memory`，单连接 pipeline 64、每个值 256 KiB，末尾在同一连接执行 `WAIT 1`。Redis 数据组默认使用 `flush`，普通 `SET` 的追加与回复分开推进。Stream 分区固定使用 `flush`，且等上一批应用、无日志 I/O 在途、日志尾等于高水位后才追加下一批。这样当前批的等待也会推迟下一批。表中 NVMe 直连的两项 follower 等待都低于 Redis 历史样本，当前主对照的差距主要落在 Stream 等前批和等待本批处理完成的时间。两组负载和持久确认条件不同，共用层还需要同条件复测。[Redis v17 压测配置](../../cluster/profile/v17-group-scheduling.md#同机结果) · [Raft 确认模式](../../../src/server/cluster/raft/runtime/group.cc#L1469) · [Redis 写入追加](../../../src/server/cluster/raft/runtime/data_node.cc#L1021) · [Stream 的追加条件](../../../src/server/stream/queue_node.cc#L1051)
+两套入口共用 Raft 的 Fetch、WAL 和组调度。Redis v16/v17 的正式压测显式选用 `memory`，单连接 pipeline 64、每个值 256 KiB，末尾在同一连接执行 `WAIT 1`。Redis 数据组默认使用 `flush`，普通 `SET` 的追加与回复分开推进。Stream 分区固定使用 `flush`。表中的 Stream 基线等上一批应用、无日志 I/O 在途、日志尾等于高水位后才追加下一批，当前批的等待也会推迟下一批。表中 NVMe 直连的两项 follower 等待都低于 Redis 历史样本，当前主对照的差距主要落在 Stream 等前批和等待本批处理完成的时间。两组负载和持久确认条件不同，共用层还需要同条件复测。[Redis v17 压测配置](../../cluster/profile/v17-group-scheduling.md#同机结果) · [Raft 确认模式](../../../src/server/cluster/raft/runtime/group.cc#L1469) · [Redis 写入追加](../../../src/server/cluster/raft/runtime/data_node.cc#L1021)
 
-## 批次设计改进
+## 与 JetStream 对齐的实现边界
+
+复核压测所用的 JetStream `57756b1` 后，优先对齐的是**稳态复制的发送与持久回报**，不是未提交提案数。下一轮先固定 Stream 深度 1，验证能否缩短本批提交；刷盘合并独立测。见[源码对照、原型范围及验收](jetstream-alignment.md)。
+
+## 批次设计实验
 
 NVMe 直连时，Stream 等待开始本批的时间有 **1.122–1.124 ms** 与上一批在途重叠。第一步让普通发布可以在上一批等多数确认或应用时追加下一批。每个 Raft 组单独控制批次大小和在途深度，持久确认继续由各入口按原有语义决定。[纯发布阶段](#纯发布阶段)
 
+### 发布流水线实现
+
+- Redis 和 Stream 共用 [`ProposalProgress`](../../../src/server/cluster/raft/runtime/proposal_progress.h)，按当前领导任期与日志位置推进确认水位。Redis 仍用原来的准入环、异步编码和追加、应用 lane、连接内 FIFO；Stream 接在同一套 Raft WAL/应用进度事件上，不引入新 worker 或轮询。
+- `streamd --stream_publish_depth` 控制每个分区的普通发布在途深度，范围 `1` 到 `4`，默认 `1`。只有纯发布批次能越过前一批的应用屏障；本地仍只有一次 WAL I/O 在途，且保留 WAL 和恢复标记的两道同步。上限为 8 MiB 未应用发布日志。控制操作与维护仍使用已应用屏障，流水线会停发并等现有批次排空。
+- 在途发布一直占用请求 ID、消息序号、回执额度和磁盘预算；重试等待原提案应用后读取回执。客户端超时只结束回包等待，不释放仍可能应用的预留。故障用例暂停两个 follower，验证两批能独立写入 leader WAL、少数派不确认，并覆盖恢复多数派或杀 leader 后按同 ID 重试。
+
+### 发布深度实测
+
+同一台 `ubuntu-bj` 的 NVMe，沿用四分区三 voter、leader 配平 2/1/1、128 B、64 个同步发布协程和 16 条连接，客户端按 slot 直连。新旧 Release 均无埋点且严格刷盘。四种配置交错各跑三轮，每轮 18 s，去掉前 3 s。结果如下：
+
+| 配置 | 吞吐中位数（条/s） | 三轮范围（条/s） | PubAck P99 中位数 |
+| --- | ---: | ---: | ---: |
+| 改动前，单批 | 20,995 | 20,847–21,024 | 6.120 ms |
+| 改动后，深度 1 | 21,036 | 20,932–21,068 | 6.136 ms |
+| 改动后，深度 2 | 16,087 | 16,050–16,101 | 7.540 ms |
+| 改动后，深度 4 | 15,980 | 15,896–16,001 | 7.742 ms |
+
+深度 1 与改动前接近；深度 2/4 分别比深度 1 少约 24%，因此**保留深度 1 为默认**。在途提案能重叠多数确认，但这组结果不支持在严格刷盘的闭环小消息负载下盲目增加深度。原始日志和脚本在 `ubuntu-bj:~/workspace/db/stream-proposal-pipeline.FY4OZ0EY/` 的 `bench-stream/`、`bench-stream.log` 和 `bench-stream.py`。
+
+另对深度 1/2/4 各做一次短测，在配平后的各分区 leader WAL 取两个稳态采样点，计算新增的完整数据批次与记录数。平均每批分别为 **7.43 / 5.11 / 5.13 条**，同步步骤并未合并。也就是说，提前追加虽然能重叠一部分多数确认等待，但每批两道同步覆盖的消息少了约三成。下一步先保住每次同步的合批密度，再独立验证刷盘合批，不继续盲目加深。采样见 `bench-batch-density.py` 和 `density-final.log`。
+
+### Redis 复用回归
+
+沿用 v17 的 `memory`、单连接 pipeline 64、256 KiB/value 和末尾 `WAIT 1`。同机交替跑三对，含 `WAIT 1` 的吞吐中位数为 **620.64 → 637.47 MiB/s**，SET 批次 P95 中位数为 **27.71 → 28.87 ms**。三对都通过故障恢复及逐值读回；吞吐中位数未降，但这一组的批次尾延迟多 1.16 ms，不能据此宣布尾延迟无退化。原始数据见同目录的 `bench-redis-final/`。
+
+Debug 和 Release 的 `data_dispatch_test` 各通过 15 项；Redis `memory`/`flush` 数据组进程回归中 19 项通过，Java Kafka 用例缺运行依赖、跳过。Stream Release 的 Go race 进程回归在深度 1、4 各通过 24 项。
+
 ### 在途提案与合批
 
-- **按任期和日志位置管理在途提案。** 把 Stream 的单个 `pending_` 扩展为按日志末偏移排序的有界队列。上一批在途时可预组下一批，WAL 可追加时按当前任期、slot 归属和连续偏移提交。提案按提交并应用的连续前缀出队，保留每条请求的独立结果。复用现有 Raft 的追加和进度事件，由 `src/server/stream/` 管理发布规划及预留。[Stream 提案](../../../src/server/stream/queue_node.cc#L450) · [Raft 组进度事件](../../../src/server/cluster/raft/runtime/group.cc#L519)
-- **批次大小随负载调整。** 低负载有可提交的请求就封批。高负载从已有排队请求合批，按记录数、字节数和最老请求的等待时间封批。每组同时限制在途批次数和未应用字节数。窗口满时沿用有界排队和背压，给控制操作留出推进机会。先试深度 `1 / 2 / 4`，根据吞吐和尾延迟选值。[现有单批记录数和字节上限](../../../src/server/stream/queue_node.cc#L96)
+- **在途批次与请求合批分开。** 实现不为凑批人为延时，也不在前一批仍占用本地 WAL 时预编码。WAL 可追加时，从已有队列取可安全准入的记录，按记录数、字节数和在途深度限额封批。[Stream 提案](../../../src/server/stream/queue_node.cc) · [Raft 组进度事件](../../../src/server/cluster/raft/runtime/group.cc#L519)
 - **单独验证刷盘合批。** 第一轮保留 WAL 单次追加和现有同步顺序，量出单纯重叠多数确认与应用等待的收益。如果剩余耗时集中在本地同步，再验证多个连续日志批次共用一次 WAL 同步和一次恢复标记同步。持久位置只推进到两道同步都完成的连续前缀，仍按各批末偏移释放确认，覆盖段切换和中途崩溃恢复。[WAL 追加限制](../../../src/server/cluster/raft/log/partition_log.cc#L542) · [两道同步](../../../src/server/cluster/raft/log/partition_log.cc#L647)
 
 下面是本地 WAL 已空闲、前一批仍等多数确认时的目标时序。
@@ -175,7 +205,7 @@ sequenceDiagram
 
 ## 待验证的阶段
 
-1. **批次深度对照。** 固定 `ubuntu-bj` 的 NVMe、128 B 正文、四分区、3 voter、leader 分布 2/1/1、64 个闭环写协程和 16 条连接，客户端按分区直连。Stream 严格刷盘交替测 `1 / 2 / 4`，保留 Go JetStream 默认刷盘的最快对照，另报 Go `sync: always` 的持久对照。按任期和末偏移关联受理、追加、本地持久、多数提交、应用和回包的时间点，区分刷盘与复制的重叠。报告吞吐、PubAck P99、实际在途深度、未应用字节、每次同步覆盖的记录数及背压，验证等待上一批的时间是否下降。
+1. **复核稳态复制路径。** [深度吞吐对照](#发布深度实测)已测，下一轮固定深度 1，按任期和末偏移关联 WAL 可读、follower 收到数据、本地持久、leader 计票、提交及回包。先分离持久位置回报与下一次 Fetch，再判断是否需要主动发送数据；刷盘合批单独测。[对齐顺序和判据](jetstream-alignment.md#最小实现与验证顺序)
 2. **共用层对照。** 用同一版本的 Redis Raft `flush` 沿用上述直连负载和并发口径，测相邻 Fetch 间隔和当前批的持久提交。若相邻间隔在同条件下仍偏高，再记录组执行器准备请求、传输队列入队和 socket 提交时点。刷盘合批作为独立变量配对复测。
 3. **两边回归。** Redis 跑原有 `memory` 和 `flush` 回归，覆盖 pipeline、条件 `SET`、`WAIT` 和旧数据恢复。Stream 在至少两批在途时验证同 ID 重试、容量和租约额度、slot 迁移、换主、崩溃重启及单副本磁盘丢失后的重建。恢复后核对已确认消息的可读内容或已提交终态，以及序号和去重回执。故障分别注入 WAL 同步和恢复标记同步边界。[Redis 回归](../../cluster/profile/v17-group-scheduling.md#实现后的防退化验收) · [Stream 回执用例](../../../tests/integration/stream/receipts_test.go#L106) · [Stream slot 迁移用例](../../../tests/integration/stream/partitions_test.go#L421)
 

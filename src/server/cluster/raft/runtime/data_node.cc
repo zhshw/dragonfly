@@ -143,7 +143,7 @@ struct AsyncPendingSet final : WatermarkWrite {
       : WatermarkWrite(epoch),
         local(std::move(local)),
         reservation(std::move(reservation)),
-        proposal{db, KeySlot(key), {}, {}, nullopt, epoch->epoch} {
+        proposal{db, KeySlot(key), {}, {}, nullopt, epoch->epoch()} {
     proposal.async = this;
     if (owned_args) {
       input.SwapArgs(*owned_args);
@@ -767,8 +767,8 @@ shared_ptr<PendingDataWrite> DataNodeImpl::TrySetImpl(DbIndex db, string_view ke
     return nullptr;
   }
   auto progress = local->reply_epoch.load();
-  while (!progress || progress->epoch != *epoch) {
-    if (progress && progress->epoch > *epoch) {
+  while (!progress || progress->epoch() != *epoch) {
+    if (progress && progress->epoch() > *epoch) {
       return nullptr;
     }
     auto next = make_shared<WriteEpoch>(*epoch);
@@ -951,23 +951,21 @@ absl::Status DataNodeImpl::QueueSet(shared_ptr<LocalPartition> local, PendingSet
 shared_ptr<WriteEpoch> DataNodeImpl::AdvanceReply(LocalPartition& local, RaftGroup::State state) {
   const auto& election = state.election.state();
   auto epoch = local.reply_epoch.load();
-  if (!epoch || election.role != QuorumRole::kLeader || epoch->epoch != election.election.epoch)
+  if (!epoch || election.role != QuorumRole::kLeader)
     return nullptr;
-  const auto offset =
-      min({state.log.End().end_offset, state.replication.HighWatermark().value_or(-1),
-           local.effects.applied_offset()});
-  const auto previous = epoch->reply_offset.load(memory_order_relaxed);
-  if (offset <= previous)
+  const auto previous =
+      epoch->progress.Advance(election.election.epoch, state.log.End().end_offset,
+                              state.replication.HighWatermark(), local.effects.applied_offset());
+  if (!previous)
     return nullptr;
   if (local.trace) {
     const auto stamp = local.trace->Now();
     auto event = local.trace->MakeEvent("raft.reply.advance", stamp, stamp);
-    event.attributes["epoch"] = to_string(epoch->epoch);
-    event.attributes["previous_offset"] = to_string(previous);
-    event.attributes["end_offset"] = to_string(offset);
+    event.attributes["epoch"] = to_string(epoch->epoch());
+    event.attributes["previous_offset"] = to_string(*previous);
+    event.attributes["end_offset"] = to_string(epoch->progress.CompletedThrough());
     local.trace->Emit(std::move(event));
   }
-  epoch->reply_offset.store(offset, memory_order_release);
   return epoch;
 }
 
@@ -1005,7 +1003,7 @@ optional<steady_clock::time_point> DataNodeImpl::PumpSets(LocalPartition& local,
       auto& write = **it;
       if (!write.IsReady() &&
           (unavailable || election.role != QuorumRole::kLeader ||
-           write.epoch()->epoch != election.election.epoch || now >= write.proposal.deadline)) {
+           write.epoch()->epoch() != election.election.epoch || now >= write.proposal.deadline)) {
         write.Reject(absl::UnavailableError("-TRYAGAIN Outcome of Raft write is unknown"));
         remember(write.epoch());
       }

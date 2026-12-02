@@ -5,11 +5,16 @@
 package stream
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,6 +25,123 @@ const (
 	batchPublishers = 16
 	batchMessages   = 40
 )
+
+// Wait for the full local record, independently of the client reply and of follower progress.
+func waitForPublishRecord(t *testing.T, n *node, id [16]byte) {
+	t.Helper()
+	eventually(t, 2*time.Second, "the publish in the local WAL", func() bool {
+		files, err := filepath.Glob(filepath.Join(partitionDir(n), "*.log"))
+		require(t, err)
+		for _, file := range files {
+			data, err := os.ReadFile(file)
+			require(t, err)
+			for _, value := range queueRecordValues(data) {
+				if bytes.Contains(value, id[:]) {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
+
+func TestPublishPipelineUncommittedPrefix(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		name := "resume"
+		if crash {
+			name = "replace-leader"
+		}
+		t.Run(name, func(t *testing.T) {
+			group := newConfiguredCluster(t, false, clusterConfig{
+				args: append(receiptArgs(60000, 60000, 2), "--stream_publish_depth=4"),
+			})
+			leader := group.leader()
+			node := &group.nodes[leader]
+			client, retry := group.streamClient(leader), group.streamClient(leader)
+			paused := []*os.Process{}
+			defer func() {
+				for _, process := range paused {
+					_ = process.Signal(syscall.SIGCONT)
+				}
+			}()
+			for i := range group.nodes {
+				if i != leader {
+					process := group.nodes[i].process
+					require(t, process.Signal(syscall.SIGSTOP))
+					paused = append(paused, process)
+				}
+			}
+
+			// B must reach its own WAL batch while A cannot get a majority.
+			a, b := newID(), newID()
+			aBody, bBody := []byte("first"), []byte("second")
+			aCall, err := client.send(enqueueOp, client.enqueuePayload(a, aBody))
+			require(t, err)
+			waitForPublishRecord(t, node, a)
+			bCall, err := client.send(enqueueOp, client.enqueuePayload(b, bBody))
+			require(t, err)
+			waitForPublishRecord(t, node, b)
+
+			// The duplicate must wait for its receipt. A third ID must hit capacity even
+			// before either publish is applied, because both in-flight batches reserve it.
+			retryCall, err := retry.send(enqueueOp, retry.enqueuePayload(a, aBody))
+			require(t, err)
+			extraCall, err := retry.send(enqueueOp, retry.enqueuePayload(newID(), []byte("extra")))
+			require(t, err)
+			r, err := retry.receive()
+			require(t, err)
+			check(t, r.correlation == extraCall && r.code == queueFull,
+				"outstanding reservations returned %+v", r)
+			client.timeout = 30 * time.Millisecond
+			_, err = client.receive()
+			var timeout net.Error
+			check(t, errors.As(err, &timeout) && timeout.Timeout(),
+				"expected no confirmation without a majority, got %v", err)
+			client.timeout = 7 * time.Second
+
+			if crash {
+				group.stop(leader, true)
+			}
+			for _, process := range paused {
+				require(t, process.Signal(syscall.SIGCONT))
+			}
+			paused = nil
+			if !crash {
+				for index, id := range []uint64{aCall, bCall} {
+					r, err := client.receive()
+					require(t, err)
+					check(t, r.correlation == id && r.code == ok, "ordered confirmation: %+v", r)
+					expectSequences(t, r.body, uint64(index+1))
+				}
+				r, err := retry.receive()
+				require(t, err)
+				check(t, r.correlation == retryCall && r.code == ok, "duplicate confirmation: %+v", r)
+				expectSequences(t, r.body, 1)
+			} else {
+				// Neither minority write can survive on the elected pair. Their offsets can
+				// be reused without the old leader confirming anything from the old term.
+				client = group.streamClient(group.leader())
+				expectSequences(t, enqueue(t, client, ok, a, aBody), 1)
+				expectSequences(t, enqueue(t, client, ok, b, bBody), 2)
+				group.start(leader)
+				eventually(t, 8*time.Second, "the restarted replica applying the confirmed prefix", func() bool {
+					replica, err := dialStream(node.stream, group.queue, 300*time.Millisecond)
+					if err != nil {
+						return false
+					}
+					defer replica.Close()
+					info, err := replica.info()
+					return err == nil && info.role == 1 && info.readyCount == 2
+				})
+			}
+			enqueue(t, client, idempotencyConflict, a, []byte("wrong body"))
+			deliveries := take(t, client, ok, 2, maxFrame, 0)
+			check(t, len(deliveries) == 2 && deliveries[0].seq == 1 && deliveries[1].seq == 2 &&
+				bytes.Equal(deliveries[0].body, aBody) && bytes.Equal(deliveries[1].body, bBody),
+				"unexpected deliveries: %+v", deliveries)
+		})
+	}
+}
 
 // Concurrent publishers share partition batches. Every sequence is assigned once, the
 // consumer receives every body once, and a leader failover keeps the committed results.

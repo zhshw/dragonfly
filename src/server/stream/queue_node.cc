@@ -4,6 +4,7 @@
 
 #include "server/stream/queue_node.h"
 
+#include <absl/container/inlined_vector.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
 #include <openssl/rand.h>
@@ -19,6 +20,7 @@
 #include "server/cluster/raft/quorum/campaign.h"
 #include "server/cluster/raft/quorum/fetch_replication.h"
 #include "server/cluster/raft/runtime/group.h"
+#include "server/cluster/raft/runtime/proposal_progress.h"
 #include "server/cluster/raft/transport/raft_listener.h"
 #include "server/stream/credit_exchange.h"
 #include "server/stream/listener.h"
@@ -43,6 +45,10 @@ constexpr auto kCommitTimeout = seconds(5);
 
 // One in-flight batch carries at most this many records and replicates within one Stream frame.
 constexpr size_t kMaxBatchRecords = 256;
+constexpr uint64_t kMaxUnappliedPublishBytes = 8 << 20;
+
+// Give maintenance and incoming control requests a drained log even under sustained publishing.
+constexpr unsigned kMaxConsecutiveAhead = 16;
 
 // Upper bound for the framing of one record inside a multi-record batch.
 constexpr uint64_t kRecordOverhead = 24;
@@ -85,12 +91,16 @@ struct Outcome {
 };
 
 struct Proposal {
-  int64_t end;
-  int32_t term;
-  TimePoint deadline;
+  raft::LogPosition position;
+  optional<TimePoint> deadline;
   vector<Outcome> outcomes;
   size_t deliveries;
-  bool blocks_take = false;
+  bool blocks_take;
+
+  // Populated only for a publish-only batch. Retained until apply, even after reply timeout.
+  set<Id> enqueues;
+  uint64_t messages = 0;
+  uint64_t bytes = 0;
 };
 
 // Records of the next batch. Each record is validated against the applied state and the
@@ -99,6 +109,10 @@ struct Plan {
   vector<string> values;
   vector<Outcome> outcomes;
   uint64_t bytes = raft::kBatchHeaderSize;
+  uint64_t byte_limit = kMaxFrame;
+  uint64_t pending_bytes = 0;
+  uint64_t pending_messages = 0;
+  size_t pending_enqueues = 0;
   set<Id> enqueues;
   set<Id> tokens;
   uint64_t messages = 0;
@@ -108,8 +122,8 @@ struct Plan {
   bool closed = false;
 
   bool Fits(size_t value_size) {
-    closed |= values.size() >= kMaxBatchRecords ||
-              bytes + value_size + kRecordOverhead > uint64_t(kMaxFrame);
+    closed |=
+        values.size() >= kMaxBatchRecords || bytes + value_size + kRecordOverhead > byte_limit;
     return !closed;
   }
   void Add(string value, Outcome outcome) {
@@ -147,7 +161,7 @@ class Queue {
  public:
   Queue(QueuePolicy policy, ReceiptPolicy receipts, optional<RetryPolicy> retry, string cluster_id,
         raft::VoterConnections addresses, PartitionSlots* slots, CreditExchange* exchange,
-        util::fb2::EventCount* changed)
+        util::fb2::EventCount* changed, uint32_t publish_depth)
       : slots_(slots),
         exchange_(exchange),
         changed_(changed),
@@ -155,7 +169,8 @@ class Queue {
         configured_receipts_(receipts),
         configured_retry_(std::move(retry)),
         cluster_id_(std::move(cluster_id)),
-        addresses_(std::move(addresses)) {
+        addresses_(std::move(addresses)),
+        publish_depth_(publish_depth) {
   }
 
   int32_t Leader() const {
@@ -238,6 +253,8 @@ class Queue {
   void PutLeader(RaftGroup::State state, string* reply) const;
   void Propose(RaftGroup::State state, Plan plan);
   void Propose(RaftGroup::State state, string value);
+  void FinishProposals(RaftGroup::State state, bool leader, optional<int64_t> hw, TimePoint now,
+                       uint64_t lease_now);
   Admission PlanEnqueue(RaftGroup::State state, ClientRequest* client, uint64_t receipt_now,
                         Plan* plan);
   Admission PlanMove(ClientRequest* client, Plan* plan);
@@ -276,7 +293,10 @@ class Queue {
   raft::VoterConnections addresses_;
   RaftGroup* group_ = nullptr;
   list<ClientRequest> waiting_;
-  optional<Proposal> pending_;
+  const uint32_t publish_depth_;
+  optional<raft::ProposalProgress> progress_;
+  absl::InlinedVector<Proposal, 4> pending_;
+  unsigned consecutive_ahead_ = 0;
 
   // Nodes stay at stable addresses until their last I/O callback has returned.
   list<Take> reads_;
@@ -396,8 +416,8 @@ absl::StatusOr<bool> Queue::Compact(RaftGroup::State state, int64_t hw) {
 }
 
 absl::StatusOr<uint64_t> Queue::StorageBytes(const raft::PartitionLog& log) {
-  // Admission is serialized at a fully applied end. Reuse the disk measurement until
-  // truncation or snapshot installation changes the files independently of replay.
+  // Refresh the base at a fully applied end. Pipelined admission uses a valid base and
+  // separately charges its unapplied batches; it must not take a new measurement mid-pipeline.
   if (!disk_usage_ || disk_usage_->generation != log.content_generation()) {
     auto measured = log.StorageBytes();
     if (!measured.ok())
@@ -459,14 +479,23 @@ void Queue::Propose(RaftGroup::State state, Plan plan) {
   auto batch = raft::MakeDataBatch(offset, term, WallMs(), plan.values);
   if (!batch.ok())
     return fail(Code::kBadRequest, "Queue batch exceeds the log batch limit");
+  const size_t bytes = batch->size();
   bool uncertain = false;
   auto status = state.replication.Append(std::move(*batch), term, &uncertain);
   if (!status.ok())
     return fail(uncertain ? Code::kOutcomeUnknown : Code::kUnavailable,
                 "Queue append did not complete");
-  pending_.emplace(Proposal{offset + int64_t(plan.values.size()), term,
-                            steady_clock::now() + kCommitTimeout, std::move(plan.outcomes),
-                            plan.deliveries, plan.blocks_take});
+  const bool publish_only = publish_depth_ > 1 && plan.enqueues.size() == plan.values.size();
+  if (!pending_.empty())
+    ++consecutive_ahead_;
+  pending_.push_back({{term, offset + int64_t(plan.values.size())},
+                      steady_clock::now() + kCommitTimeout,
+                      std::move(plan.outcomes),
+                      plan.deliveries,
+                      plan.blocks_take,
+                      publish_only ? std::move(plan.enqueues) : set<Id>{},
+                      publish_only ? plan.messages : 0,
+                      bytes});
 }
 
 void Queue::Propose(RaftGroup::State state, string value) {
@@ -474,6 +503,47 @@ void Queue::Propose(RaftGroup::State state, string value) {
   plan.blocks_take = true;
   plan.Add(std::move(value), {});
   Propose(state, std::move(plan));
+}
+
+void Queue::FinishProposals(RaftGroup::State state, bool leader, optional<int64_t> hw,
+                            TimePoint now, uint64_t lease_now) {
+  auto interrupt = [](Proposal& proposal) {
+    for (auto& outcome : proposal.outcomes) {
+      if (outcome.reply)
+        outcome.reply(ErrorPayload(Code::kOutcomeUnknown, "Queue commit interrupted"));
+    }
+    proposal.outcomes.clear();
+    proposal.deadline.reset();
+  };
+  const auto term = state.election.state().election.epoch;
+  if (!leader || (progress_ && progress_->epoch() != term)) {
+    for (auto& proposal : pending_)
+      interrupt(proposal);
+    pending_.clear();
+    progress_.reset();
+  }
+  if (!pending_.empty()) {
+    if (!progress_)
+      progress_.emplace(term);
+    progress_->Advance(term, state.log.End().end_offset, hw, state_.applied);
+    for (auto& proposal : pending_) {
+      if (proposal.deadline && *proposal.deadline <= now)
+        interrupt(proposal);
+    }
+    while (!pending_.empty() && progress_->Covers(pending_.front().position)) {
+      for (auto& outcome : pending_.front().outcomes) {
+        if (!outcome.reply)
+          continue;
+        if (outcome.lease_until && outcome.lease_until <= lease_now)
+          outcome.reply(ErrorPayload(Code::kOutcomeUnknown, "Queue lease expired during commit"));
+        else
+          outcome.reply(std::move(outcome.success));
+      }
+      pending_.erase(pending_.begin());
+    }
+  }
+  if (pending_.empty())
+    consecutive_ahead_ = 0;
 }
 
 Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* client,
@@ -526,16 +596,20 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
     return Admission::kReplied;
   }
 
-  if ((state_.layout || request.partitioned_nats) &&
-      plan->next_sequence > kSequenceLimit - request.count) {
+  // A retry of a planned request is answered from its receipt after that batch applies.
+  if (plan->closed || plan->enqueues.contains(request.request_id) ||
+      (plan->pending_enqueues && ranges::any_of(pending_, [&](const Proposal& p) {
+         return p.enqueues.contains(request.request_id);
+       })))
+    return Admission::kDeferred;
+  const auto sequence_limit =
+      state_.layout || request.partitioned_nats ? kSequenceLimit : UINT64_MAX;
+  if (plan->next_sequence > sequence_limit - request.count) {
     client->reply(ErrorPayload(Code::kQueueFull, "Partition sequence space exhausted"));
     return Admission::kReplied;
   }
-
-  // A retry of a request in this batch is answered from its receipt after the batch applies.
-  if (plan->closed || plan->enqueues.contains(request.request_id))
-    return Admission::kDeferred;
-  if (!state_.CanReserveReceipts(request.count, plan->enqueues.size(), plan->messages)) {
+  if (!state_.CanReserveReceipts(request.count, plan->enqueues.size() + plan->pending_enqueues,
+                                 plan->messages + plan->pending_messages)) {
     client->reply(ErrorPayload(Code::kQueueFull, "Queue receipt budget reached"));
     return Admission::kReplied;
   }
@@ -552,8 +626,9 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   }
   if (!plan->Fits(value.size()))
     return Admission::kDeferred;
-  uint64_t reserved = (state_.messages.size() + plan->messages + request.count) *
-                      state_.retry.max_attempts * kControlBytesPerAttempt;
+  uint64_t reserved =
+      (state_.messages.size() + plan->pending_messages + plan->messages + request.count) *
+      state_.retry.max_attempts * kControlBytesPerAttempt;
   auto used = StorageBytes(raft_state.log);
   if (!used.ok()) {
     client->reply(ErrorPayload(Code::kUnavailable, "Queue storage usage unavailable"));
@@ -563,7 +638,7 @@ Queue::Admission Queue::PlanEnqueue(RaftGroup::State raft_state, ClientRequest* 
   uint64_t scratch = (state_.receipt_policy ? state_.receipt_policy->SnapshotBudget() : 0) +
                      state_.retry.SnapshotBudget() +
                      (state_.moves.revision ? state_.moves.SnapshotBytes() : 0);
-  const uint64_t bytes = plan->bytes + value.size() + kRecordOverhead;
+  const uint64_t bytes = plan->pending_bytes + plan->bytes + value.size() + kRecordOverhead;
   if (*used > budget || bytes + reserved + kLogHeadroom + scratch > budget - *used) {
     client->reply(ErrorPayload(Code::kQueueFull, "Queue log budget reached"));
     return Admission::kReplied;
@@ -980,7 +1055,9 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   };
 
   if (!unavailable && applied && state_.Recovered() && reads_.empty() &&
-      !raft_state.log.IoPending() && state_.trim_cut > raft_state.log.StartOffset()) {
+      !raft_state.log.IoPending() &&
+      (!leader || raft_state.log.End().end_offset == state_.applied) &&
+      state_.trim_cut > raft_state.log.StartOffset()) {
     if (!compact_retry_ || now >= *compact_retry_) {
       auto compacted = Compact(raft_state, *hw);
       if (absl::IsResourceExhausted(compacted.status()) && raft_state.log.io_failure().ok()) {
@@ -1014,10 +1091,11 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   const bool routing_ready = slots_->Ready() && !needs_layout;
   const bool activate_receipts = configured_receipts_.Valid() && !state_.receipt_policy;
   const bool activate_retry = configured_retry_ && !state_.retry_configured;
-  const bool ready =
-      leader && applied && state_.Recovered() && !activate_receipts && !activate_retry;
+  const bool recovered =
+      leader && hw && state_.Recovered() && !activate_receipts && !activate_retry;
+  const bool ready = recovered && applied;
   const uint64_t receipt_now =
-      ready && state_.receipt_policy
+      recovered && state_.receipt_policy
           ? receipt_clock_.Observe(election.election.epoch, state_.receipt_time, now)
           : state_.receipt_time;
   const auto receipt_expiry = state_.NextReceiptExpiry();
@@ -1029,27 +1107,9 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       ready ? lease_clock_.Observe(election.election.epoch, state_.lease_time, now)
             : state_.lease_time;
 
-  if (pending_) {
-    if (!leader || pending_->term != election.election.epoch || pending_->deadline <= now) {
-      for (auto& outcome : pending_->outcomes) {
-        if (outcome.reply)
-          outcome.reply(ErrorPayload(Code::kOutcomeUnknown, "Queue commit interrupted"));
-      }
-      pending_.reset();
-    } else if (pending_->end <= state_.applied) {
-      for (auto& outcome : pending_->outcomes) {
-        if (!outcome.reply)
-          continue;
-        if (outcome.lease_until && outcome.lease_until <= lease_now)
-          outcome.reply(ErrorPayload(Code::kOutcomeUnknown, "Queue lease expired during commit"));
-        else
-          outcome.reply(std::move(outcome.success));
-      }
-      pending_.reset();
-    }
-  }
+  FinishProposals(raft_state, leader, hw, now, lease_now);
   auto can_append = [&] {
-    return leader && applied && state_.applied >= state_.recovery_end && !pending_ &&
+    return leader && applied && state_.applied >= state_.recovery_end && pending_.empty() &&
            !raft_state.log.IoPending() && raft_state.log.End().end_offset == *hw;
   };
 
@@ -1158,10 +1218,38 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     }
   }
 
-  // Client records share one batch. Each is planned on the applied state plus earlier records.
+  // Only plain publishes may append ahead of apply. The earlier, fully applied barrier
+  // still owns leases, settlement, recovery, moves and maintenance records.
   const bool writable = ready && !maintenance && can_append();
+  const bool publishing = recovered && !pending_.empty() && !pending_.back().enqueues.empty();
+  const bool append_ahead =
+      publishing && pending_.size() < publish_depth_ && consecutive_ahead_ < kMaxConsecutiveAhead &&
+      pending_.front().deadline && !raft_state.log.IoPending() &&
+      raft_state.log.End() == pending_.back().position && disk_usage_ &&
+      disk_usage_->generation == raft_state.log.content_generation() && reads_.empty() &&
+      (state_.expirations.empty() || state_.expirations.begin()->first > lease_now) &&
+      (!receipt_expiry || *receipt_expiry > receipt_now) &&
+      (!failed_expiry || *failed_expiry > lease_now) &&
+      !ranges::any_of(waiting_, [&](const ClientRequest& c) {
+        const auto op = c.request.op;
+        return !c.closed->load(memory_order_acquire) &&
+               c.request.resource == state_.policy.resource && c.wait_until > now &&
+               op != Op::kEnqueue && op != Op::kInfo && op != Op::kStreamInfo &&
+               op != Op::kConsumerInfo && op != Op::kGetMessage && op != Op::kFailed;
+      });
   Plan plan;
   plan.next_sequence = state_.next_sequence;
+  if (append_ahead) {
+    for (const auto& proposal : pending_) {
+      plan.pending_enqueues += proposal.enqueues.size();
+      plan.pending_messages += proposal.messages;
+      plan.pending_bytes += proposal.bytes;
+    }
+    plan.next_sequence += plan.pending_messages;
+    plan.byte_limit = min<uint64_t>(
+        kMaxFrame, kMaxUnappliedPublishBytes - min(plan.pending_bytes, kMaxUnappliedPublishBytes));
+  }
+  const auto* last = pending_.empty() ? nullptr : &pending_.back();
   bool earlier_pull_pending = false;
   auto progress_read = [&](list<Take>::iterator it) {
     auto status = ReadTake(raft_state, leader, *it);
@@ -1212,13 +1300,14 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
                 (slots_->Managed() && request.op == Op::kTake)) &&
                !routing_ready) {
       reply = ErrorPayload(Code::kUnavailable, "Queue routing layout is not ready");
-    } else if (!ready) {
+    } else if (!ready && !(publishing && request.op == Op::kEnqueue)) {
       reply = ErrorPayload(Code::kUnavailable, "Queue partition is recovering");
     }
     if (!reply && request.op == Op::kTake) {
       // Distinct reads reserve their messages and credit before I/O. Once a Lease is
       // planned, wait for its apply before selecting messages from Ready again.
-      if (!maintenance && !plan.blocks_take && (pending_ ? !pending_->blocks_take : writable)) {
+      if (!maintenance && !plan.blocks_take &&
+          (last ? last->deadline && !last->blocks_take : writable)) {
         auto admission = StartTake(raft_state, lease_now, &client);
         if (admission != Admission::kDeferred) {
           if (admission == Admission::kAdded)
@@ -1230,15 +1319,16 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
       // A router probe may claim an already-ready message as soon as the previous
       // Lease applies. Wait through at most that batch, and only if a matching message
       // and a credit remain after accounting for every reserved delivery.
-      if (request.partitioned_nats && !request.wait_ms && pending_ && pending_->deliveries) {
+      if (request.partitioned_nats && !request.wait_ms && last && last->deadline &&
+          last->deliveries) {
         if (client.wait_for_end < 0) {
-          const size_t reserved = pending_->deliveries + reserved_sequences_.size();
+          const size_t reserved = last->deliveries + reserved_sequences_.size();
           if (state_.LeaseLimit() - state_.leased.size() > reserved &&
               Deliverable(lease_now, request.bucket, reserved))
-            client.wait_for_end = pending_->end;
+            client.wait_for_end = last->position.end_offset;
         }
-        if (client.wait_for_end == pending_->end) {
-          wake_at(pending_->deadline);
+        if (client.wait_for_end == last->position.end_offset) {
+          wake_at(*last->deadline);
           ++it;
           continue;
         }
@@ -1266,7 +1356,7 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
           progress_read(reads_.begin());
         continue;
       }
-    } else if (!reply && writable) {
+    } else if (!reply && (writable || (append_ahead && request.op == Op::kEnqueue))) {
       auto admission =
           request.op == Op::kEnqueue    ? PlanEnqueue(raft_state, &client, receipt_now, &plan)
           : request.op == Op::kMoveSlot ? PlanMove(&client, &plan)
@@ -1288,8 +1378,10 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
   }
   if (!plan.values.empty())
     Propose(raft_state, std::move(plan));
-  if (pending_)
-    wake_at(pending_->deadline);
+  for (const auto& proposal : pending_) {
+    if (proposal.deadline)
+      wake_at(*proposal.deadline);
+  }
   if (ready && receipt_expiry && can_append()) {
     uint64_t delay = *receipt_expiry > receipt_now ? *receipt_expiry - receipt_now : 1;
     wake_at(now + milliseconds(delay));
@@ -1298,9 +1390,9 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
     uint64_t delay = at > lease_now ? at - lease_now : 1;
     wake_at(now + milliseconds(min<uint64_t>(delay, 500)));
   };
-  if (leader && !state_.expirations.empty() && !pending_)
+  if (leader && !state_.expirations.empty() && pending_.empty())
     wake_lease(state_.expirations.begin()->first);
-  if (leader && failed_expiry && !pending_)
+  if (leader && failed_expiry && pending_.empty())
     wake_lease(*failed_expiry);
 
   // A waiting TAKE wakes when the first delayed redelivery becomes due.
@@ -1317,6 +1409,8 @@ optional<TimePoint> Queue::Drive(RaftGroup::State raft_state, bool unavailable) 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
                       util::AcceptServer* acceptor) {
   namespace raft = cluster::raft;
+  if (options.publish_depth < 1 || options.publish_depth > 4)
+    return absl::InvalidArgumentError("--stream_publish_depth must be between 1 and 4");
   auto identity = raft::ReadRaftDirectory(options.dir);
   if (!identity.ok())
     return identity.status();
@@ -1442,10 +1536,11 @@ absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool,
   for (uint32_t i = 0; i < options.partitions; ++i) {
     auto partition_policy = policy;
     partition_policy.resource.partition = options.partition + i;
-    queues.emplace(partition_policy.resource.partition,
-                   make_unique<Queue>(partition_policy, options.receipts, retry, options.cluster_id,
-                                      *addresses, slots.get(), &exchange,
-                                      slots->Managed() ? &changed : nullptr));
+    queues.emplace(
+        partition_policy.resource.partition,
+        make_unique<Queue>(partition_policy, options.receipts, retry, options.cluster_id,
+                           *addresses, slots.get(), &exchange,
+                           slots->Managed() ? &changed : nullptr, options.publish_depth));
   }
 
   auto submit = [&](Request request, auto closed, Listener::Reply reply) {

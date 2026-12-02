@@ -19,7 +19,7 @@ using namespace std;
 TEST(WriteProgressTest, BindingAndEpochFenceProgressAndTerminalErrors) {
   auto epoch = make_shared<WriteEpoch>(4);
   WatermarkWrite first(epoch), rejected(epoch), next_epoch(make_shared<WriteEpoch>(5));
-  epoch->reply_offset.store(9);
+  epoch->progress.Advance(4, 9, 9, 9);
   EXPECT_FALSE(first.IsReady());
   first.Bind({10, 4, 8});
   EXPECT_TRUE(first.IsReady());
@@ -43,16 +43,33 @@ TEST(WriteProgressTest, HeadSubscriptionSurvivesNonReadyProgress) {
   util::fb2::detail::Waiter waiter{wake};
   auto subscription = head.Subscribe(&waiter);
   ASSERT_TRUE(subscription);
-  epoch->reply_offset.store(7);
+  epoch->progress.Advance(4, 7, 7, 7);
   epoch->changed.notifyAll();
   EXPECT_FALSE(head.IsReady());
-  epoch->reply_offset.store(8);
+  epoch->progress.Advance(4, 8, 8, 8);
   epoch->changed.notifyAll();
   EXPECT_TRUE(head.IsReady());
   EXPECT_EQ(wakes, 2u);
   subscription.reset();
   epoch->changed.notifyAll();
   EXPECT_EQ(wakes, 2u);
+}
+
+TEST(ProposalProgressTest, ReleasesOnlyTheConfirmedAppliedPrefixInItsEpoch) {
+  ProposalProgress progress(4);
+  const LogPosition first{4, 8}, second{4, 10};
+  EXPECT_FALSE(progress.Advance(5, 10, 10, 10));
+  EXPECT_FALSE(progress.Advance(4, 10, nullopt, 10));
+  EXPECT_FALSE(progress.Covers(first));
+  EXPECT_EQ(progress.Advance(4, 8, 10, 10), -1);
+  EXPECT_TRUE(progress.Covers(first));
+  EXPECT_FALSE(progress.Covers(second));
+  EXPECT_FALSE(progress.Advance(4, 10, 10, 8));
+  EXPECT_FALSE(progress.Advance(4, 10, 7, 10));
+  EXPECT_EQ(progress.Advance(4, 10, 10, 10), 8);
+  EXPECT_TRUE(progress.Covers(second));
+  EXPECT_FALSE(progress.Covers({5, 8}));
+  EXPECT_FALSE(ProposalProgress(5).Covers({5, 8}));
 }
 
 class DataDispatchTest : public BaseFamilyTest, public DataCommandHandler {

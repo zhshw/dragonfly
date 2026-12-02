@@ -7,16 +7,20 @@
 #include <atomic>
 
 #include "server/cluster/raft/data/command_handler.h"
+#include "server/cluster/raft/runtime/proposal_progress.h"
 
 namespace dfly::cluster::raft {
 
 // One object per admitted leader epoch. Old records retain their own epoch after leadership
 // changes; progress in a new epoch can never complete an old record with a reused offset.
 struct WriteEpoch {
-  explicit WriteEpoch(int32_t epoch) : epoch(epoch) {
+  explicit WriteEpoch(int32_t epoch) : progress(epoch) {
   }
-  const int32_t epoch;
-  std::atomic<int64_t> reply_offset{-1};
+  int32_t epoch() const {
+    return progress.epoch();
+  }
+
+  ProposalProgress progress;
   util::fb2::EventCount changed;
 };
 
@@ -29,7 +33,7 @@ class WatermarkWrite : public PendingDataWrite {
 
   bool IsReady() const override {
     // Read progress first: a later progress publication must expose an earlier rejection.
-    const auto offset = epoch_->reply_offset.load(std::memory_order_acquire);
+    const auto offset = epoch_->progress.CompletedThrough();
     const auto state = state_.load(std::memory_order_acquire);
     return state == State::kRejected || (state == State::kBound && position.end_offset <= offset);
   }
@@ -51,7 +55,7 @@ class WatermarkWrite : public PendingDataWrite {
   void Bind(DataWritePosition value) {
     if (state_.load(std::memory_order_relaxed) != State::kQueued)
       return;
-    if (value.epoch != epoch_->epoch || value.end_offset < 0) {
+    if (!epoch_->progress.Accepts({value.epoch, value.end_offset})) {
       Reject(absl::FailedPreconditionError("Invalid Raft reply binding"));
       return;
     }

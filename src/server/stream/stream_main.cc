@@ -59,6 +59,8 @@ ABSL_FLAG(uint32_t, stream_partitions, 1,
 ABSL_FLAG(uint32_t, stream_lease_ms, 30000, "Stream delivery lease in milliseconds.");
 ABSL_FLAG(uint32_t, stream_max_inflight, 1024, "Maximum outstanding delivery leases.");
 ABSL_FLAG(uint64_t, stream_max_log_bytes, 256 << 20, "Stream log admission budget in bytes.");
+ABSL_FLAG(uint32_t, stream_publish_depth, 1,
+          "Maximum in-flight publish-only batches per partition (1 to 4).");
 ABSL_FLAG(uint32_t, stream_enqueue_receipt_ms, 0, "Retention time for Stream enqueue receipts.");
 ABSL_FLAG(uint32_t, stream_ack_receipt_ms, 0, "Retention time for Stream ACK receipts.");
 ABSL_FLAG(uint32_t, stream_max_enqueue_receipts, 0, "Maximum retained Stream enqueue receipts.");
@@ -158,7 +160,8 @@ int main(int argc, char* argv[]) {
        GetFlag(FLAGS_stream_nats_mapping),
        GetFlag(FLAGS_stream_admin_password),
        GetFlag(FLAGS_stream_nats_bucket_consumers),
-       std::move(tags)},
+       std::move(tags),
+       GetFlag(FLAGS_stream_publish_depth)},
       pool.get(), &acceptor);
   pool->Stop();
   if (!status.ok())

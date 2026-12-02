@@ -45,6 +45,7 @@ struct QueueOptions {
   std::string admin_credential;
   bool bucket_consumers = false;
   LockTagOptions tags = {};
+  uint32_t publish_depth = 1;
 };
 
 absl::Status RunQueue(QueueOptions options, util::ProactorPool* pool, util::AcceptServer* acceptor);
