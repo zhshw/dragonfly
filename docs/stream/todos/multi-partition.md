@@ -57,6 +57,8 @@
 
 ### ubuntu-bj 单机三副本对照
 
+本节保留 slot 路由首次落地时的单分区兼容性和扩展基线。后续的并发租约合批、跨节点转发和官方 Go JetStream 对照使用相同的 128 B 同步负载，另有逐条消息的 OTEL 慢路径分解。[优化后的 Release 测量](performance.md)
+
 在同一台 i7-13700KF（24 个逻辑 CPU，Linux `7.0.0-43-generic`）上运行三个 voter。三个数据目录均在 WD_BLACK SN770 的 ext4 分区。旧版是 `b51f87ad` 的队列角色，候选是 `df5e087d` 的 `streamd`。二者均用 GCC 15.2 Release、`WITH_RAFT_FOLLY=ON`、同一份 Folly 和 liburing 构建。可执行文件 SHA256 前 12 位分别为 `be700174532d`、`0265337e3940`。
 
 每进程一个 Helio proactor，每个分区有独立 Raft 执行器。64 个发布协程共用 16 个连接，同步发布 128 B 正文和唯一 ID。纯发布不消费。端到端增加 64 个消费协程和 16 个连接，每次最多 Fetch 8 条，逐条 AckSync。此时客户端将未确认消息限制在 4096 条以内。单分区连 leader，多分区从三个 voter 轮流接入。每组 3 轮，每轮 60 s，去掉前 10 s。P99 分别从发布开始计到 PubAck 和 AckSync，积压为结束时已发布数减已确认数。对照对象是拆分前的队列实现。
