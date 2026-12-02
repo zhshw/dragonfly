@@ -111,7 +111,60 @@ python3 resource-stats.py
 
 ## 纯发布 PubAck 的逐阶段对照
 
-两边客户端按 slot 直连 leader 的 PubAck 分段对照、follower Fetch 回报链路、原始 Trace 和刷盘控制见[性能阶段分析](../profile/stage-analysis.md)。
+两边客户端按 slot 直连 leader 的 PubAck 分段对照、follower Fetch 回报链路、原始 Trace 和刷盘控制见[性能阶段分析](../profile/stage-analysis.md)。单分区单发布者在 tmpfs 上直连各自 leader 的一轮独立控制中，Stream 和 Go 严格组分别为 5,640、3,779 条/s。
+
+## 为什么增加分区追不上默认 Go JetStream
+
+四分区正式基准里，默认 Go 的纯发布和端到端吞吐分别为 Stream 的 7.09 倍和 4.29 倍。只在 Go 上把刷盘从默认改为 `sync: always`，这两项从 166,733 和 67,159 条/s 降到 15,742 和 3,902 条/s。两版 Go 都使用 R3 WorkQueue stream 和 R3 durable consumer。默认模式仍会复制并应用发布、投递和 ACK 的状态，WAL 写入可以先留在页缓存。对于本次 AckExplicit pull consumer，Go 在 consumer 组取得多数并应用投递记录后才发正文，ACK 回执也等 consumer 组应用，随后正文回收走 stream 组。Go 的每个物理分区有两条独立的 Raft 提交流水线，leader 能缓存多个未提交的 append。[Go WAL 配置](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/jetstream_cluster.go#L4115) · [Raft leader 批处理](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/raft.go#L3779) · [投递门槛](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/consumer.go#L6032) · [ACK 应用](https://github.com/nats-io/nats-server/blob/57756b1ed90948137f658a9991923278c41cebb8/server/jetstream_cluster.go#L9442)
+
+### 四到八分区把同一批并发切成更小的提案
+
+用相同 Release 诊断二进制，在原 NVMe 上按 4、8、8、4 分区顺序执行四个独立的 650 ms 采集窗口。四、八分区分别有 15、27 份清单，每份都与实际事件数一致且零丢弃。表中每个范围取该分区数两个窗口的最小和最大值。两次同步合计按同一 voter、分区、任期和末偏移匹配，要求两个同步区间都完整落在提案起止内。
+
+| 650 ms 稳态窗口 | 4 分区 | 8 分区 |
+| --- | ---: | ---: |
+| leader 提案数 | 1,317–1,383 | 2,533–2,545 |
+| 每提案平均记录数 | 14.63–14.77 | 7.45–7.47 |
+| 每个含租约的提案平均服务的 Fetch 数 | 1.79–1.81 | 1.18–1.19 |
+| 每个提案平均签发的投递数，含无租约提案 | 6.87–6.94 | 3.49–3.51 |
+| 提案到应用 P50 | 1.76–1.87 ms | 1.97–1.99 ms |
+| leader WAL 和恢复标记两次同步合计 P50 | 1.04–1.06 ms | 1.16–1.18 ms |
+| 同步占所有匹配提案总时长 | 55%–58% | 58%–59% |
+| 空探测 / 全部探测 | 0/1,186、5/1,148 | 0/1,111、2/1,111 |
+| Raft worker 排队 P99 | 0.062–0.066 ms | 0.025–0.027 ms |
+| 转发连接等待 P99，各操作范围 | 1.75–2.35 ms | 1.77–2.19 ms |
+
+同一分区的 Enqueue、Lease 和 ACK 进入同一条日志。下一批提案要等前一批应用、当前日志没有待完成 I/O，且日志尾等于高水位。按各窗口所有 leader 提案时长之和除以分区数和采样长度，提案占据约 98%–99% 的分区时间。八分区让提案数约翻倍，但每批签发的投递数约减半。各分区投递数差异小，八分区两窗的 8 个 leader 各发出了约 1,100 条消息。空探测几乎消失，转发连接等候和 worker 排队也没有随分区数显著增加。[分区提交门槛](../../../src/server/stream/queue_node.cc#L1032) · [两段严格同步](../../../src/server/cluster/raft/log/partition_log.cc#L647)
+
+客户端配对数据覆盖 8,856–9,520 条消息/窗。四分区每条 `AckSync` 平均 3.72–3.88 ms，八分区为 3.98–4.01 ms。将每次 Fetch 的等待均摊到该批，再加逐条等待 ACK，平均每条占用一个消费协程 4.26–4.42 ms 和 4.49–4.54 ms。64 个消费协程持续串行等回复，于是两者都约落在 14k–15k 条/s。八分区两窗内最慢的 1% 平均用 340–343 ms，其中 305–309 ms 发生在从发布到 leader 选出租约的阶段。真实分区活动、客户端等待和积压是不同层级的指标，分区 P99 不能直接与端到端 P99 相加。
+
+### 去掉物理设备等待后的差距
+
+控制实验保持同一套 Release 二进制、R3、64 个发布协程、64 个消费协程、Fetch(8) 和逐条 AckSync。在相同主机将本轮三个数据目录放在 tmpfs 上，双方仍然走原来的刷盘代码，文件系统不需要把同步请求落到 NVMe。各轮 26 s，去掉前约 4.3 s。Stream 四分区端到端两次用 ext4 和两次用 tmpfs，其他表项为单轮控制。tmpfs 数字只用于分析路径。
+
+| 后端与存储 | 分区 | 纯发布（条/s） | 端到端（条/s） |
+| --- | ---: | ---: | ---: |
+| Stream / ext4 | 4 | 23,510（正式基准中位数） | 15,681–16,187 |
+| Stream / tmpfs | 4 | 37,942 | 21,997–24,337 |
+| Stream / tmpfs | 8 | — | 19,761 |
+| Go JetStream 严格刷盘 / tmpfs | 4 | 163,154 | 69,880 |
+| Go JetStream 默认 / ext4 | 4 | 166,733（正式基准中位数） | 67,159（正式基准中位数） |
+
+物理盘等待会显著限制两边严格刷盘的速度。把盘等待去掉后，四分区 Go 严格组在 tmpfs 的端到端吞吐是 Stream 的 2.87–3.18 倍，纯发布是 4.30 倍。纯发布的差距发生在进入领取和 ACK 路径之前。Go 默认组在 tmpfs 上的一轮端到端达到 74,097 条/s。
+
+tmpfs 上再用诊断二进制采两窗。四、八分区的两道 leader 同步合计 P50 只剩 0.012、0.014 ms，约占配对提案用时的 1%，但提案到应用 P50 仍为 1.27、1.53 ms。再以同一末偏移和任期关联 follower 的带数据 Fetch、下一次 Fetch 报告该位置和 leader 高水位，保留高水位推进前只观测到一个报告的完整样本。四分区匹配 1,839 个提案，八分区匹配 3,147 个。leader WAL 写完至 follower 数据 RPC 返回的中位数分别为 0.77、0.78 ms，follower 收到数据至下一次 Fetch 上报该位置分别为 0.31、0.63 ms。两条链路按同机单调时钟配对，前者包含当时的 Fetch 和接收调度。后者包含 follower 记录和发起下一次 Fetch 的用时。只靠减少 leader 同步无法缩短这些区间，单批提交门槛会让每批承担这段复制和报告成本。[Fetch 持久位置回报](../../../src/server/cluster/raft/runtime/group.cc#L1437)
+
+Go 默认组另采了 20 s 的客户端时间戳。1,125,813 条成功 ACK 中，单条 `AckSync` 平均 0.741 ms，成功 Fetch 平均 1.056 ms，把 Fetch 等待均摊后每条占用消费协程 0.945 ms。64 个串行消费协程对应约 67.7k 条/s，实测为 67.55k 条/s。Stream 四分区同类窗口的 4.26–4.42 ms/条和 Go 默认的 0.945 ms/条说明了相同并发数下端到端吞吐如何拉开。严格 Go 的独立窗口中单条 ACK 平均为 6.19 ms，成功 Fetch 为 20.07 ms。Go 的分段数据来自客户端，未从服务端 Trace 拆分其等待。
+
+### 并发与入口对照
+
+八分区的正式负载用 64 个发布、64 个消费协程，各占 16 条连接。用同一 Release 在 ext4 上只把两端一起增至 128 个协程、32 条连接，端到端从首尾对照的 15,341–15,451 条/s 提升到 21,720 条/s。只将消费侧增至 128 个时，完成 13,734 条/s，期末积压 361 条。两端仍为 64 时，将每次 Fetch 从 8 增至 16，八分区完成 16,437 条/s，四分区为 16,909 条/s。这些是单轮变量对照，服务端在途上限与持久化配置一致。
+
+把每个 Stream 进程的 Helio proactor 从 1 调到 4，ext4 的四、八分区单轮分别是 18,215 和 17,965 条/s，tmpfs 的四分区是 18,777 条/s。增加入口线程未解除四到八分区的吞吐平台。Go 默认组在 ext4 补测的四分区为 68,387 条/s，八分区两轮分别为 64,729 和 66,681 条/s。单机配置下，默认 Go 在这个负载里也未从四到八分区获得收益。 四分区同轮稳态采样中，Stream 三个进程合计使用约 2.5 个 CPU 核，Go 默认约 17.2 个。现有分段和线程对照说明两者能重叠的工作量不同，进程总 CPU 数本身不能定位一条关键路径。
+
+这批补测在 `ubuntu-bj:~/workspace/db/jetstream-compare.Napteab6/`，包括 30 轮成功且互不重叠的补测。Go 两次短测第一次在启动阶段返回 `no responders`，保留初始日志，重跑后取成功结果。实验脚本与逐秒资源计数保存在该目录和 `scale-study/`。OTEL 对照可运行 `python3 scale-trace-stats.py`、`python3 scale-commit-stats.py`、`python3 scale-client-stats.py`。
+
+新采的六个 OTEL 窗口已导入 Langfuse，126 条 Trace、868,107 条观测全部与采集清单核对一致。[四分区 NVMe](http://172.31.23.2:3007/project/dragonfly-performance/traces/6a66639c6d2d61cb6af832fa0578e3a0) · [八分区 NVMe](http://172.31.23.2:3007/project/dragonfly-performance/traces/0e65b41cb979df491a4127961383d5f9) · [四分区 tmpfs](http://172.31.23.2:3007/project/dragonfly-performance/traces/91908d0e7ec5d12d11a5b497f2d98708) · [八分区 tmpfs](http://172.31.23.2:3007/project/dragonfly-performance/traces/d06ef535060cc75b5ac32fac86ee2898)
 
 ## 历史 Debug 数据
 
