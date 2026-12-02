@@ -431,6 +431,8 @@ class PartitionRouter::Impl {
       auto wake = deadline;
       string error;
       for (uint32_t i = 0; i < count_ && !closed->load() && total < limit; ++i) {
+        if (steady_clock::now() >= call_deadline)
+          break;
         request.resource.partition = first_.partition + (start + i) % count_;
         request.count = limit - total;
         request.max_response_bytes = budget - items.size();
@@ -464,16 +466,18 @@ class PartitionRouter::Impl {
         items.append(data.remaining());
         total += count;
       }
+      // The key was registered before the probes. On an ordinary long-poll expiry
+      // return the empty result already observed instead of dispatching an expired RPC.
+      if (!total && !closed->load() && steady_clock::now() < deadline) {
+        if (!error.empty())
+          wake = min(wake, steady_clock::now() + milliseconds(100));
+        changed_->wait_until(key.epoch(), wake);
+      }
       if (total || closed->load() || steady_clock::now() >= deadline) {
         if (!total && !error.empty())
           return error;
         break;
       }
-      // Register before probing so a commit concurrent with the scan cannot be lost. Each
-      // ingress hosts a Raft replica of every group. Delayed retries also supply a deadline.
-      if (!error.empty())
-        wake = min(wake, steady_clock::now() + milliseconds(100));
-      changed_->wait_until(key.epoch(), wake);
       start = (start + 1) % count_;
     } while (true);
     string response = StatusPayload(Code::kOk);

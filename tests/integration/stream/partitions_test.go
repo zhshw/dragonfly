@@ -342,6 +342,42 @@ func TestNATSSharedAckLimit(t *testing.T) {
 	require(t, err)
 	check(t, len(msgs) == 1 && string(msgs[0].Data) == "group one", "released permit did not reach partition one")
 	require(t, msgs[0].AckSync())
+
+	// Competing pulls on the same partition share its last credit until ACK commits.
+	for _, body := range []string{"first", "second"} {
+		_, err := other.Publish("work.tasks.{bar}.same", []byte(body))
+		require(t, err)
+	}
+	_, js0 := connectNATS(t, group.nodes[0].nats)
+	subs := []*nats.Subscription{sub, bindNATS(t, js0)}
+	type pullResult struct {
+		messages []*nats.Msg
+		err      error
+	}
+	results := make(chan pullResult, len(subs))
+	start := make(chan struct{})
+	for _, consumer := range subs {
+		go func() {
+			<-start
+			got, err := consumer.Fetch(1, nats.MaxWait(time.Second))
+			results <- pullResult{got, err}
+		}()
+	}
+	close(start)
+	var claimed []*nats.Msg
+	for range subs {
+		r := <-results
+		if r.err != nil && !errors.Is(r.err, nats.ErrTimeout) {
+			require(t, r.err)
+		}
+		claimed = append(claimed, r.messages...)
+	}
+	check(t, len(claimed) == 1 && string(claimed[0].Data) == "first", "concurrent pulls returned %v", claimed)
+	require(t, claimed[0].AckSync())
+	msgs, err = sub.Fetch(1, nats.MaxWait(natsWait))
+	require(t, err)
+	check(t, len(msgs) == 1 && string(msgs[0].Data) == "second", "after ACK got %v", msgs)
+	require(t, msgs[0].AckSync())
 }
 
 const moveCredential = "slot-move-fixture"
