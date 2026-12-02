@@ -109,6 +109,10 @@ python3 fix-stats.py
 python3 resource-stats.py
 ```
 
+## 纯发布 PubAck 的逐阶段对照
+
+两边客户端按 slot 直连 leader 的 PubAck 分段对照、follower Fetch 回报链路、原始 Trace 和刷盘控制见[性能阶段分析](../profile/stage-analysis.md)。
+
 ## 历史 Debug 数据
 
 ubuntu-bj，Debug 构建，单机三副本，loopback：

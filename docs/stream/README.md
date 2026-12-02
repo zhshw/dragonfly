@@ -16,6 +16,7 @@
 | [Folly I/O 设计](io.md) | 以 NATS 的读写、输出队列和慢连接处理为参考，定义 Folly 实现 |
 | [磁盘日志与恢复](storage.md) | 日志格式、保留边界、截断证明、快照安装和副本追赶 |
 | [实施与验收](implementation.md) | 改动入口、阶段边界、故障测试和性能验证 |
+| [性能阶段分析](profile/stage-analysis.md) | 客户端直连 leader 时的 PubAck、Raft 复制，以及端到端确认耗时 |
 
 每个 voter 可打开 1 到 64 个队列分区，分别选主。NATS 的可选逻辑桶和 Redis tag 都使用同一张 16384-slot 归属表。在三个共驻 voter 上已验证跨分区领取、确认、带旧租约的在线迁槽和原盘恢复。当前监听使用 loopback 明文 TCP，跨机器放置和 TLS 的进度见[实现清单](todos.md)。
 
