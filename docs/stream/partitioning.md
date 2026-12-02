@@ -103,6 +103,32 @@ sequenceDiagram
     Q-->>W: 经入口返回正文和指向 Q 的 ACK 地址
 ```
 
+### 并发 Fetch 如何共用一次提交
+
+分区在已提交的 Ready 或到期重投集合中为每个 Fetch 选择不同的消息，预留本组的租约额度，再并行读取正文。每组同时为领取请求预留最多 128 条消息，正文缓冲合计最多 4 MiB。按领取顺序把已读好的 Lease 记录放入同一 Raft 提案，为每条消息分配独立 token 和连续的分区内投递序号。多数持久提交并应用后，各 Fetch 才能收到自己的正文和 ACK 地址。读失败、连接提前关闭或任期改变时，未提交的预留随读请求释放。[读取与预留](../../src/server/stream/queue_node.cc#L718) · [租约规划](../../src/server/stream/queue_node.cc#L927)
+
+```mermaid
+sequenceDiagram
+    participant C as 两个 nats.go worker
+    participant I as 接入 voter
+    participant L as 分区 leader
+    participant R as Raft 副本
+    C->>I: 两次 Fetch
+    I->>L: 转发 Take A
+    I->>L: 转发 Take B
+    L->>L: 为 A、B 预留不同消息和额度，读取已提交正文
+    L->>R: 一个 Raft 批次包含 Lease A、Lease B
+    R-->>L: 报告已持久化的位置
+    L->>L: 推进高水位，按记录顺序应用租约
+    L-->>I: 按请求编号返回各自的消息和 token
+    I-->>C: 每个 Fetch 只收到自己的结果
+    C->>I: AckSync(token)
+    I->>L: 在签发组提交 ACK
+    L-->>C: 经入口返回已提交的确认
+```
+
+跨节点转发沿用原生协议的 HELLO 和 correlation ID。每个 peer 最多保留 8 条连接，单连接按对端通告的并发额度发送已排队的请求，当前原生监听器允许 4 个在途请求。每批最多携带一个可能返回正文的操作，其余位置可承载入队或结算。入口按编号匹配乱序响应；断连后，已发出且还没有回执的请求返回结果未知。分区探测发现有匹配消息、也有尚未预留的额度时，可以等正在提交的那一批租约应用后再取数。没有可领取工作时继续轮转到其他分区。[转发连接](../../src/server/stream/partition_router.cc#L324) · [性能对照与 Trace](todos/performance.md)
+
 ## slot 迁移时序
 
 迁移的单位是一个队列中的一个 slot。假设源组 P 持有代次 g，目标组为 Q。两个提交点分别决定谁可以接受新发布、谁可以开始投递新消息。图中的确认均以对应 Raft 组已提交并应用的记录为准。

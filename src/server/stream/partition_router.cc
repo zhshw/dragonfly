@@ -10,6 +10,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <list>
 
 #include "server/lock_tag.h"
 #include "util/fiber_socket_base.h"
@@ -79,19 +80,16 @@ bool SetDeadline(util::FiberSocketBase* socket, Deadline deadline) {
   return true;
 }
 
-// This connection is checked out by exactly one fiber, so only one request can be in flight.
-optional<string> Exchange(util::FiberSocketBase* socket, Op op, string_view payload,
-                          Deadline deadline) {
-  if (payload.size() > kMaxFrame - 12)
-    return nullopt;
-  string frame;
-  Put<uint32_t>(payload.size() + 12, &frame);
-  Put(static_cast<uint16_t>(op), &frame);
-  Put<uint16_t>(0, &frame);
-  Put<uint64_t>(1, &frame);
-  frame.append(payload);
-  if (!SetDeadline(socket, deadline) || socket->Write(io::Buffer(frame)))
-    return nullopt;
+void AppendFrame(Op op, uint64_t correlation, string_view payload, string* frame) {
+  Put<uint32_t>(payload.size() + 12, frame);
+  Put(static_cast<uint16_t>(op), frame);
+  Put<uint16_t>(0, frame);
+  Put(correlation, frame);
+  frame->append(payload);
+}
+
+optional<string> ReadReply(util::FiberSocketBase* socket, Op op, Deadline deadline,
+                           uint64_t* correlation) {
   char header[kFrameHeaderSize];
   if (!SetDeadline(socket, deadline))
     return nullopt;
@@ -101,10 +99,9 @@ optional<string> Exchange(util::FiberSocketBase* socket, Op op, string_view payl
   Reader reader({header, sizeof(header)});
   uint32_t length;
   uint16_t response_op, flags;
-  uint64_t correlation;
   if (!reader.Number(&length) || length < 14 || length > kMaxFrame ||
       !reader.Number(&response_op) || response_op != static_cast<uint16_t>(op) ||
-      !reader.Number(&flags) || flags != 1 || !reader.Number(&correlation) || correlation != 1)
+      !reader.Number(&flags) || flags != 1 || !reader.Number(correlation))
     return nullopt;
   string result(length - 12, '\0');
   if (!SetDeadline(socket, deadline))
@@ -115,8 +112,27 @@ optional<string> Exchange(util::FiberSocketBase* socket, Op op, string_view payl
   return result;
 }
 
+optional<string> Exchange(util::FiberSocketBase* socket, Op op, string_view payload,
+                          Deadline deadline) {
+  string frame;
+  AppendFrame(op, 1, payload, &frame);
+  if (!SetDeadline(socket, deadline) || socket->Write(io::Buffer(frame)))
+    return nullopt;
+  uint64_t correlation;
+  auto reply = ReadReply(socket, op, deadline, &correlation);
+  return reply && correlation == 1 ? std::move(reply) : nullopt;
+}
+
+struct Channel {
+  Socket socket;
+  uint64_t next_correlation = 2;
+  uint16_t max_requests = 1;
+  uint32_t frame_limit = kMaxFrame;
+};
+
 bool Connect(const raft::QuorumEndpoint& address, string_view credential, Deadline deadline,
-             Socket* socket) {
+             Channel* channel) {
+  auto* socket = &channel->socket;
   socket->reset(fb::ProactorBase::me()->CreateSocket());
   if (!SetDeadline(socket->get(), deadline))
     return false;
@@ -131,6 +147,12 @@ bool Connect(const raft::QuorumEndpoint& address, string_view credential, Deadli
   Put(kMaxFrame, &hello);
   auto result = Exchange(socket->get(), Op::kHello, hello, deadline);
   if (!result || Status(*result) != 0)
+    return false;
+  Reader advertised(*result);
+  uint16_t status, version;
+  if (!advertised.Number(&status) || !advertised.Number(&version) || version != 1 ||
+      !advertised.Number(&channel->frame_limit) || channel->frame_limit < kMinFrame ||
+      !advertised.Number(&channel->max_requests) || channel->max_requests == 0)
     return false;
   string auth;
   PutString("stream", &auth);
@@ -194,8 +216,8 @@ class PartitionRouter::Impl {
     pending_->Wait();
     owner_->Await([this] {
       for (auto& [id, peer] : peers_)
-        for (auto& socket : peer.idle)
-          socket->Close();
+        for (auto& channel : peer.idle)
+          channel.socket->Close();
       peers_.clear();
     });
   }
@@ -252,35 +274,129 @@ class PartitionRouter::Impl {
     if (peer == addresses_.end())
       return ErrorPayload(Code::kUnavailable, "Partition leader is not known");
     auto& pool = peers_[id];
-    while (pool.idle.empty() && pool.open >= kConnectionsPerPeer) {
-      auto key = pool.available.prepareWait();
-      if (steady_clock::now() >= deadline)
-        return ErrorPayload(Code::kBusy, "Partition connection deadline expired");
-      pool.available.wait_until(key.epoch(), deadline);
+    auto call = make_shared<Forward>();
+    call->payload = EncodeForwardNats(request);
+    if (call->payload.size() > kMaxFrame - 12)
+      return ErrorPayload(Code::kBadRequest, "Forwarded request exceeds frame limit");
+    call->deadline = deadline;
+    call->reads_body =
+        request.op == Op::kTake || request.op == Op::kGetMessage || request.op == Op::kFailed;
+    auto queued = pool.waiting.insert(pool.waiting.end(), call);
+    if (pool.workers < kConnectionsPerPeer) {
+      ++pool.workers;
+      pending_->Add();
+      owner_->Dispatch([this, &pool, endpoint = peer->second] {
+        while (!pool.waiting.empty())
+          ForwardBatch(endpoint, pool);
+        --pool.workers;
+        pending_->Dec();
+      });
     }
-    Socket socket;
-    if (!pool.idle.empty()) {
-      socket = std::move(pool.idle.back());
-      pool.idle.pop_back();
+    if (!call->ready.WaitFor(max(steady_clock::duration::zero(), deadline - steady_clock::now()))) {
+      if (call->dispatched)
+        return ErrorPayload(Code::kOutcomeUnknown, "Forwarded request timed out");
+      pool.waiting.erase(queued);
+      return ErrorPayload(Code::kBusy, "Partition connection deadline expired");
+    }
+    return std::move(*call->result);
+  }
+
+  struct Forward {
+    string payload;
+    Deadline deadline;
+    bool reads_body = false;
+    bool dispatched = false;
+    optional<string> result;
+    fb::Done ready;
+
+    void Complete(string value) {
+      result = std::move(value);
+      ready.Notify();
+    }
+  };
+
+  struct PeerPool {
+    vector<Channel> idle;
+    size_t workers = 0;
+    list<shared_ptr<Forward>> waiting;
+  };
+
+  void ForwardBatch(const raft::QuorumEndpoint& peer, PeerPool& pool) {
+    Channel channel;
+    auto first = pool.waiting.front();
+    pool.waiting.pop_front();
+    first->dispatched = true;
+    if (pool.idle.empty()) {
+      if (!Connect(peer, credential_, first->deadline, &channel)) {
+        if (channel.socket)
+          channel.socket->Close();
+        first->Complete(ErrorPayload(Code::kUnavailable, "Could not connect to partition leader"));
+        return;
+      }
     } else {
-      ++pool.open;
-      if (!Connect(peer->second, credential_, deadline, &socket)) {
-        if (socket)
-          socket->Close();
-        --pool.open;
-        pool.available.notify();
-        return ErrorPayload(Code::kUnavailable, "Could not connect to partition leader");
+      channel = std::move(pool.idle.back());
+      pool.idle.pop_back();
+    }
+
+    // Collect requests already waiting for this peer without delaying the first write.
+    // One body-bearing response plus small receipts fits the native listener output budget.
+    vector<shared_ptr<Forward>> calls;
+    string frames;
+    bool reads_body = false;
+    Deadline write_deadline = Deadline::max();
+    Deadline read_deadline = Deadline::min();
+    const uint64_t first_id = channel.next_correlation;
+    auto append = [&](const shared_ptr<Forward>& call) {
+      calls.push_back(call);
+      AppendFrame(Op::kForwardNats, channel.next_correlation++, call->payload, &frames);
+      write_deadline = min(write_deadline, call->deadline);
+      read_deadline = max(read_deadline, call->deadline);
+      reads_body |= call->reads_body;
+    };
+    if (first->payload.size() + 12 > channel.frame_limit) {
+      first->Complete(
+          ErrorPayload(Code::kBadRequest, "Forwarded request exceeds peer frame limit"));
+    } else if (steady_clock::now() >= first->deadline) {
+      first->Complete(ErrorPayload(Code::kBusy, "Partition deadline expired before dispatch"));
+    } else {
+      append(first);
+    }
+    while (!pool.waiting.empty() && calls.size() < channel.max_requests) {
+      auto call = pool.waiting.front();
+      if (steady_clock::now() >= call->deadline || (reads_body && call->reads_body) ||
+          frames.size() + kFrameHeaderSize + call->payload.size() >
+              min(kMaxFrame, channel.frame_limit))
+        break;
+      pool.waiting.pop_front();
+      call->dispatched = true;
+      append(call);
+    }
+    bool ok = true;
+    if (!calls.empty() && !SetDeadline(channel.socket.get(), write_deadline)) {
+      for (auto& call : calls)
+        call->Complete(ErrorPayload(Code::kBusy, "Partition deadline expired before dispatch"));
+      pool.idle.push_back(std::move(channel));
+      return;
+    }
+    if (!calls.empty())
+      ok = !channel.socket->Write(io::Buffer(frames));
+    for (size_t i = 0; ok && i < calls.size(); ++i) {
+      uint64_t id = 0;
+      auto reply = ReadReply(channel.socket.get(), Op::kForwardNats, read_deadline, &id);
+      const uint64_t index = id - first_id;
+      ok = reply && index < calls.size() && !calls[index]->result;
+      if (ok)
+        calls[index]->Complete(std::move(*reply));
+    }
+    if (ok) {
+      pool.idle.push_back(std::move(channel));
+    } else {
+      channel.socket->Close();
+      for (auto& call : calls) {
+        if (!call->result)
+          call->Complete(ErrorPayload(Code::kOutcomeUnknown, "Forward interrupted"));
       }
     }
-    auto result = Exchange(socket.get(), Op::kForwardNats, EncodeForwardNats(request), deadline);
-    if (result) {
-      pool.idle.push_back(std::move(socket));
-    } else {
-      socket->Close();
-      --pool.open;
-    }
-    pool.available.notify();
-    return result ? std::move(*result) : ErrorPayload(Code::kOutcomeUnknown, "Forward interrupted");
   }
 
   string Describe(Request request, const Closed& closed, Deadline deadline) {
@@ -379,11 +495,6 @@ class PartitionRouter::Impl {
   atomic_uint active_{0};
   fb::BlockingCounter pending_{0};
   uint32_t next_ = 0;
-  struct PeerPool {
-    vector<Socket> idle;
-    size_t open = 0;
-    fb::EventCount available;
-  };
   map<int32_t, PeerPool> peers_;
 };
 

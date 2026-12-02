@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -185,6 +186,80 @@ func TestNATSPartitionRouting(t *testing.T) {
 		require(t, err)
 		check(t, info.readyCount == 0 && info.inflight == 0, "partition %d still has deliveries: %+v", p, info)
 	}
+}
+
+// Multiple requests share the link from one ingress to the remote partition leader.
+// Match each PubAck to its own body, including requests retried after losing that link.
+func TestNATSForwardedReplies(t *testing.T) {
+	group := newConfiguredCluster(t, true, clusterConfig{args: []string{"--stream_partitions=4"}})
+	const partition = 2
+	const subject = "work.tasks.{order-42}.forward"
+	leader := group.partitionLeader(partition)
+	entry := (leader + 1) % replicas
+	const clients = 16
+	var conns [clients]*nats.Conn
+	var streams [clients]nats.JetStreamContext
+	for i := range clients {
+		conns[i], streams[i] = connectNATS(t, group.nodes[entry].nats)
+	}
+	publish := func(prefix string) {
+		t.Helper()
+		start := make(chan struct{})
+		results := make(chan error, clients)
+		for i, js := range streams {
+			go func() {
+				<-start
+				for j := range 4 {
+					id := fmt.Sprintf("%s-%d-%d", prefix, i, j)
+					ack, err := js.Publish(subject, []byte(id), nats.MsgId(id))
+					if err != nil {
+						results <- err
+						return
+					}
+					if ack.Sequence>>48 != partition {
+						results <- fmt.Errorf("%s routed to sequence %d", id, ack.Sequence)
+						return
+					}
+					msg, err := js.GetMsg(natsStream, ack.Sequence)
+					if err != nil {
+						results <- err
+						return
+					}
+					if msg.Sequence != ack.Sequence || string(msg.Data) != id {
+						results <- fmt.Errorf("PubAck for %s points to %q at %d", id, msg.Data, msg.Sequence)
+						return
+					}
+				}
+				results <- nil
+			}()
+		}
+		close(start)
+		for range clients {
+			require(t, <-results)
+		}
+	}
+	publish("healthy")
+
+	// PONG on each ingress connection shows that it parsed the publish before the peer exits.
+	victim := group.nodes[leader].process
+	require(t, victim.Signal(syscall.SIGSTOP))
+	defer victim.Signal(syscall.SIGCONT)
+	for i, js := range streams {
+		id := fmt.Sprintf("retry-%d-0", i)
+		_, err := js.PublishAsync(subject, []byte(id), nats.MsgId(id))
+		require(t, err)
+	}
+	for _, nc := range conns {
+		require(t, nc.FlushTimeout(natsWait))
+	}
+	group.stop(leader, true)
+	for p := range uint32(partitionCount) {
+		group.partitionLeader(p)
+	}
+	publish("retry")
+	info, err := streams[0].StreamInfo(natsStream)
+	require(t, err)
+	check(t, info.State.Msgs == 2*clients*4, "recovered %d messages, want %d", info.State.Msgs, 2*clients*4)
 }
 
 func TestNATSLogicalBucketAndNativeTag(t *testing.T) {

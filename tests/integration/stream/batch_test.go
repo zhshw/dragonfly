@@ -139,6 +139,11 @@ func TestNATSBatchedCommits(t *testing.T) {
 						pullErrs <- err
 						return
 					}
+					if meta.Sequence.Consumer != meta.Sequence.Stream {
+						pullErrs <- fmt.Errorf("first delivery of stream sequence %d has consumer sequence %d",
+							meta.Sequence.Stream, meta.Sequence.Consumer)
+						return
+					}
 					if string(msg.Data) != bodies[meta.Sequence.Stream] {
 						pullErrs <- fmt.Errorf("sequence %d body %q, want %q", meta.Sequence.Stream,
 							msg.Data, bodies[meta.Sequence.Stream])
